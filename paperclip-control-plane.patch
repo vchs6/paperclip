@@ -1,0 +1,210 @@
+diff --git a/Dockerfile b/Dockerfile
+index e1dc55eb..47e8f1f0 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -75,7 +75,15 @@ COPY packages/adapters/openclaw-gateway/package.json packages/adapters/openclaw-
+ COPY packages/adapters/opencode-local/package.json packages/adapters/opencode-local/
+ COPY packages/adapters/pi-local/package.json packages/adapters/pi-local/
+ COPY packages/plugins/sdk/package.json packages/plugins/sdk/
+-COPY --parents packages/plugins/sandbox-providers/./*/package.json packages/plugins/sandbox-providers/
++COPY packages/plugins/sandbox-providers/boxd/package.json packages/plugins/sandbox-providers/boxd/
++COPY packages/plugins/sandbox-providers/cloudflare/package.json packages/plugins/sandbox-providers/cloudflare/
++COPY packages/plugins/sandbox-providers/createos/package.json packages/plugins/sandbox-providers/createos/
++COPY packages/plugins/sandbox-providers/daytona/package.json packages/plugins/sandbox-providers/daytona/
++COPY packages/plugins/sandbox-providers/e2b/package.json packages/plugins/sandbox-providers/e2b/
++COPY packages/plugins/sandbox-providers/exe-dev/package.json packages/plugins/sandbox-providers/exe-dev/
++COPY packages/plugins/sandbox-providers/kubernetes/package.json packages/plugins/sandbox-providers/kubernetes/
++COPY packages/plugins/sandbox-providers/modal/package.json packages/plugins/sandbox-providers/modal/
++COPY packages/plugins/sandbox-providers/novita/package.json packages/plugins/sandbox-providers/novita/
+ COPY packages/plugins/paperclip-plugin-fake-sandbox/package.json packages/plugins/paperclip-plugin-fake-sandbox/
+ COPY packages/plugins/plugin-llm-wiki/package.json packages/plugins/plugin-llm-wiki/
+ COPY packages/plugins/plugin-workspace-diff/package.json packages/plugins/plugin-workspace-diff/
+@@ -460,6 +468,46 @@ EXPOSE 3100
+ ENTRYPOINT ["/usr/bin/tini", "-s", "--", "docker-entrypoint.sh"]
+ CMD ["node", "server/dist-runtime/index.mjs"]
+ 
++# Strip bundled runtimes before copying the app into a fresh image. Removing
++# them after a COPY would retain their bytes in the published image layers.
++FROM build AS control-plane-app
++RUN node scripts/strip-control-plane-runtime.mjs /app
++
++FROM node:24-trixie-slim AS control-plane
++ARG USER_UID=1000
++ARG USER_GID=1000
++WORKDIR /app
++RUN apt-get update \
++  && apt-get install -y --no-install-recommends ca-certificates curl git gosu tini \
++  && rm -rf /var/lib/apt/lists/* \
++  && usermod -u "$USER_UID" --non-unique node \
++  && groupmod -g "$USER_GID" --non-unique node \
++  && usermod -g "$USER_GID" -d /paperclip node \
++  && mkdir -p /paperclip \
++  && chown node:node /paperclip
++COPY --chmod=755 scripts/docker-entrypoint.sh /usr/local/bin/
++COPY --chown=node:node --from=control-plane-app /app /app
++ARG PAPERCLIP_BUILD_VERSION=""
++ARG PAPERCLIP_BUILD_COMMIT=""
++ENV NODE_ENV=production \
++  HOME=/paperclip \
++  HOST=0.0.0.0 \
++  PORT=3100 \
++  SERVE_UI=true \
++  PAPERCLIP_EXTERNAL_DATABASE_REQUIRED=1 \
++  PAPERCLIP_HOME=/paperclip \
++  PAPERCLIP_INSTANCE_ID=default \
++  PAPERCLIP_BUILD_VERSION=${PAPERCLIP_BUILD_VERSION} \
++  PAPERCLIP_BUILD_COMMIT=${PAPERCLIP_BUILD_COMMIT} \
++  USER_UID=${USER_UID} \
++  USER_GID=${USER_GID} \
++  PAPERCLIP_CONFIG=/paperclip/instances/default/config.json \
++  PAPERCLIP_DEPLOYMENT_MODE=authenticated \
++  PAPERCLIP_DEPLOYMENT_EXPOSURE=private
++EXPOSE 3100
++ENTRYPOINT ["/usr/bin/tini", "-s", "--", "docker-entrypoint.sh"]
++CMD ["node", "server/dist-runtime/index.mjs"]
++
+ # Cloud image variant (build with `--target cloud`): the production image
+ # plus built bundled sandbox-provider plugins. Managed instances receive a
+ # `plugins.autoInstall` key list through PAPERCLIP_MANAGED_CONFIG and
+diff --git a/doc/DOCKER.md b/doc/DOCKER.md
+index 77d3bb5e..73c2e68f 100644
+--- a/doc/DOCKER.md
++++ b/doc/DOCKER.md
+@@ -41,6 +41,55 @@ This avoids transpiling them through the tsx loader on every boot. To check a
+ build boots, run `scripts/server-boot-smoke.sh node server/dist-runtime/index.mjs`;
+ PR CI runs the same check after `pnpm build`.
+ 
++## Control-plane image
++
++```sh
++docker buildx build --load --target control-plane -t paperclip-control-plane .
++docker run --rm -p 3100:3100 -v paperclip-data:/paperclip \
++  -e DATABASE_URL \
++  paperclip-control-plane
++```
++
++Set `DATABASE_URL` in your shell to a PostgreSQL connection string reachable
++from the container before running it. The server uses the external database
++for Paperclip state and runs its normal schema migration checks. The Dockerfile
++requires BuildKit.
++
++The target ships the Paperclip API and Web UI. Embedded PostgreSQL, agent
++executables, the local Runner daemon and provider packs are left out of the
++runtime image. For an externally hosted agent, select the `http` adapter and
++set its `url` to the agent endpoint, along with any required request headers.
++The external service handles execution. For a private-network HTTP agent,
++set `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST` to the endpoint's
++exact origin, such as `http://agent:8080`.
++
++The HTTP adapter needs no Runner provider pack. For other configurations
++that require a controller-owned pack, mount a compatible pack read-only and
++set `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` to its container path.
++The control plane retains the adapter and protocol libraries loaded by the
++server. The workspace uses pnpm links between package-local `node_modules`
++directories and the root virtual store, so mounting just one of these paths
++does not provide a portable runtime dependency tree.
++
++### Remote lead and worker pool
++
++Configure the lead Agent with the `http` adapter and an endpoint on its
++external service. Give that service a Paperclip API identity authorized to
++create tasks, and have it enqueue unassigned tasks in a shared Channel.
++Run each Worker outside the control plane as a headless Agent with its own
++credentials and execution command:
++
++```sh
++pc tasks run --ready ops/work --as worker-1 -- /path/to/worker-command
++```
++
++Run the same command under each Worker's identity to process tasks in parallel.
++Paperclip grants a single active claim per task, and the CLI renews the claim
++during execution. Run the command repeatedly to keep draining the queue.
++Install the CLI and the execution command on the Worker hosts. See
++[Headless tutorials](HEADLESS-TUTORIALS.md) for agent setup and
++[Channels and queues](CHANNELS-AND-QUEUES.md) for claim expiry and retry behavior.
++
+ ## Standard images and downstream composition
+ 
+ The Docker workflow publishes the standard `production` target for Linux AMD64
+diff --git a/server/src/__tests__/docker-build-stamp.test.ts b/server/src/__tests__/docker-build-stamp.test.ts
+index fb0a4906..f7df11f1 100644
+--- a/server/src/__tests__/docker-build-stamp.test.ts
++++ b/server/src/__tests__/docker-build-stamp.test.ts
+@@ -163,7 +163,7 @@ describe("Application image Runner", () => {
+   it("compiles the Runner only in the runner-artifacts stages", () => {
+     const names = [...dockerfile.matchAll(/^FROM \S+ AS (\S+)$/gm)].map((match) => match[1]);
+     const application = names.filter((name) => !name.startsWith("runner-artifacts"));
+-    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
++    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "control-plane-app", "control-plane", "cloud-plugins", "cloud-server-deps", "cloud"]);
+     for (const name of application) {
+       expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc|gcc)\b/);
+     }
+diff --git a/server/src/index.ts b/server/src/index.ts
+index 03f91909..28c2cf24 100644
+--- a/server/src/index.ts
++++ b/server/src/index.ts
+@@ -540,6 +540,13 @@ async function startServerWithDatabaseTeardown(
+   let startupDbInfo:
+     | { mode: "external-postgres"; connectionString: string }
+     | { mode: "embedded-postgres"; dataDir: string; port: number };
++  if (process.env.PAPERCLIP_EXTERNAL_DATABASE_REQUIRED === "1" &&
++      !isPostgresConnectionString(startupConfig.databaseUrl ?? "")) {
++    throw new StartupRefusalError(
++      "database-contract-unmet",
++      "This Paperclip deployment requires an external PostgreSQL connection. Set DATABASE_URL or config.database.connectionString.",
++    );
++  }
+   if ("deploymentMode" in startupConfig) assertCloudDatabaseContract(startupConfig);
+   if (startupConfig.databaseUrl) {
+     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
+diff --git a/scripts/strip-control-plane-runtime.mjs b/scripts/strip-control-plane-runtime.mjs
+new file mode 100644
+index 00000000..18bc0737
+--- /dev/null
++++ b/scripts/strip-control-plane-runtime.mjs
+@@ -0,0 +1,45 @@
++// Run in the build stage, before its files are copied into the final image.
++// Keep protocol libraries and Paperclip's remote orchestration helpers.
++import { readdir, readFile, rm } from "node:fs/promises";
++import { join, resolve } from "node:path";
++
++const app = resolve(process.argv[2] ?? ".");
++const cliPackages = /^(?:@agentclientprotocol\/(?:claude-agent-acp|codex-acp)|@anthropic-ai\/(?:claude-code|claude-agent-sdk(?:-.+)?)|@openai\/codex(?:-.+)?|@github\/copilot(?:-.+)?|@google\/gemini-cli|@moonshot-ai\/kimi-code|opencode-(?:ai|darwin-.+|linux-.+|windows-.+))$/;
++const isBundledPostgres = (name) => name === "embedded-postgres" || name.startsWith("@embedded-postgres/");
++const cliBins = new Set(["acpx", "claude", "claude-agent-acp", "codex", "codex-acp", "copilot", "gemini", "kimi", "opencode"]);
++
++async function strip(directory, parent = "") {
++  for (const entry of await readdir(directory, { withFileTypes: true })) {
++    const path = join(directory, entry.name);
++    if (parent === ".bin" && cliBins.has(entry.name)) {
++      await rm(path, { force: true });
++      continue;
++    }
++
++    if (parent === "node_modules" || parent.startsWith("@")) {
++      const name = parent.startsWith("@") ? `${parent}/${entry.name}` : entry.name;
++      if (cliPackages.test(name) || isBundledPostgres(name)) {
++        await rm(path, { recursive: true, force: true });
++        continue;
++      }
++      if (name === "acpx" && entry.isDirectory()) {
++        // The control plane imports acpx/runtime. Remove only the executable.
++        const { bin } = JSON.parse(await readFile(join(path, "package.json"), "utf8"));
++        await rm(join(path, typeof bin === "string" ? bin : bin.acpx), { force: true });
++      }
++    }
++
++    if (entry.isDirectory()) await strip(path, entry.name);
++  }
++}
++
++for (const path of [
++  "cli",
++  "server/provider-assets",
++  "server/dist/vendor/paperclip-runner/bin",
++  "packages/paperclip-runner/provider-assets",
++  "packages/paperclip-runner/dist/bin",
++]) {
++  await rm(join(app, path), { recursive: true, force: true });
++}
++await strip(app);
