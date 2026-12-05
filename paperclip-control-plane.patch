@@ -1,5 +1,5 @@
 diff --git a/Dockerfile b/Dockerfile
-index e1dc55eb..47e8f1f0 100644
+index e1dc55eb..5f5aadc5 100644
 --- a/Dockerfile
 +++ b/Dockerfile
 @@ -75,7 +75,15 @@ COPY packages/adapters/openclaw-gateway/package.json packages/adapters/openclaw-
@@ -19,13 +19,20 @@ index e1dc55eb..47e8f1f0 100644
  COPY packages/plugins/paperclip-plugin-fake-sandbox/package.json packages/plugins/paperclip-plugin-fake-sandbox/
  COPY packages/plugins/plugin-llm-wiki/package.json packages/plugins/plugin-llm-wiki/
  COPY packages/plugins/plugin-workspace-diff/package.json packages/plugins/plugin-workspace-diff/
-@@ -460,6 +468,46 @@ EXPOSE 3100
+@@ -460,6 +468,53 @@ EXPOSE 3100
  ENTRYPOINT ["/usr/bin/tini", "-s", "--", "docker-entrypoint.sh"]
  CMD ["node", "server/dist-runtime/index.mjs"]
  
-+# Strip bundled runtimes before copying the app into a fresh image. Removing
-+# them after a COPY would retain their bytes in the published image layers.
-+FROM build AS control-plane-app
++# Reuse the resolved lockfile and pnpm store from deps. Start with an empty
++# install tree so build-only packages cannot remain in the virtual store.
++FROM deps AS control-plane-deps
++RUN find /app -type d -name node_modules -prune -exec rm -rf {} + \
++  && pnpm install --prod --offline --frozen-lockfile
++
++# Copy compiled output without its build-time dependency tree. Strip bundled
++# runtimes before copying to the final image so their bytes stay out of its layers.
++FROM control-plane-deps AS control-plane-app
++COPY --from=build --exclude=node_modules --exclude=**/node_modules /app /app
 +RUN node scripts/strip-control-plane-runtime.mjs /app
 +
 +FROM node:24-trixie-slim AS control-plane
@@ -67,10 +74,10 @@ index e1dc55eb..47e8f1f0 100644
  # plus built bundled sandbox-provider plugins. Managed instances receive a
  # `plugins.autoInstall` key list through PAPERCLIP_MANAGED_CONFIG and
 diff --git a/doc/DOCKER.md b/doc/DOCKER.md
-index 77d3bb5e..73c2e68f 100644
+index 77d3bb5e..58669008 100644
 --- a/doc/DOCKER.md
 +++ b/doc/DOCKER.md
-@@ -41,6 +41,55 @@ This avoids transpiling them through the tsx loader on every boot. To check a
+@@ -41,6 +41,57 @@ This avoids transpiling them through the tsx loader on every boot. To check a
  build boots, run `scripts/server-boot-smoke.sh node server/dist-runtime/index.mjs`;
  PR CI runs the same check after `pnpm build`.
  
@@ -99,8 +106,10 @@ index 77d3bb5e..73c2e68f 100644
 +The HTTP adapter needs no Runner provider pack. For other configurations
 +that require a controller-owned pack, mount a compatible pack read-only and
 +set `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` to its container path.
-+The control plane retains the adapter and protocol libraries loaded by the
-+server. The workspace uses pnpm links between package-local `node_modules`
++The control plane retains a production-only pnpm install, including the
++adapter and protocol libraries loaded by the server. Build-time dependencies
++such as TypeScript and the test runner stay in the build stage. The workspace
++uses pnpm links between package-local `node_modules`
 +directories and the root virtual store, so mounting just one of these paths
 +does not provide a portable runtime dependency tree.
 +
@@ -127,7 +136,7 @@ index 77d3bb5e..73c2e68f 100644
  
  The Docker workflow publishes the standard `production` target for Linux AMD64
 diff --git a/server/src/__tests__/docker-build-stamp.test.ts b/server/src/__tests__/docker-build-stamp.test.ts
-index fb0a4906..f7df11f1 100644
+index fb0a4906..a1884b0d 100644
 --- a/server/src/__tests__/docker-build-stamp.test.ts
 +++ b/server/src/__tests__/docker-build-stamp.test.ts
 @@ -163,7 +163,7 @@ describe("Application image Runner", () => {
@@ -135,7 +144,7 @@ index fb0a4906..f7df11f1 100644
      const names = [...dockerfile.matchAll(/^FROM \S+ AS (\S+)$/gm)].map((match) => match[1]);
      const application = names.filter((name) => !name.startsWith("runner-artifacts"));
 -    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
-+    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "control-plane-app", "control-plane", "cloud-plugins", "cloud-server-deps", "cloud"]);
++    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "control-plane-deps", "control-plane-app", "control-plane", "cloud-plugins", "cloud-server-deps", "cloud"]);
      for (const name of application) {
        expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc|gcc)\b/);
      }
