@@ -56,10 +56,10 @@ index c7b063ac..96980045 100644
      PAPERCLIP_HOME=/paperclip \
      PAPERCLIP_INSTANCE_ID=default \
 diff --git a/doc/DOCKER.md b/doc/DOCKER.md
-index 77d3bb5e..e9780314 100644
+index 77d3bb5e..d7d54bf0 100644
 --- a/doc/DOCKER.md
 +++ b/doc/DOCKER.md
-@@ -41,6 +41,81 @@ This avoids transpiling them through the tsx loader on every boot. To check a
+@@ -41,6 +41,82 @@ This avoids transpiling them through the tsx loader on every boot. To check a
  build boots, run `scripts/server-boot-smoke.sh node server/dist-runtime/index.mjs`;
  PR CI runs the same check after `pnpm build`.
  
@@ -116,8 +116,9 @@ index 77d3bb5e..e9780314 100644
 +accepts space-separated sandbox provider directory names, or an empty value
 +to omit sandbox plugins. Each selected plugin is built from the checkout and
 +shipped with its standalone production dependencies. The Kubernetes Sandbox
-+backend requires the Agent Sandbox controller serving
-+`agents.x-k8s.io/v1beta1`; the `batch/v1` Job backend is still available.
++backend requires the Agent Sandbox controller serving the selected
++`agents.x-k8s.io` API version (`v1alpha1` or `v1beta1`). Configure it per
++environment or set the company default in the plugin settings.
 +
 +### Remote lead and worker pool
 +
@@ -142,7 +143,7 @@ index 77d3bb5e..e9780314 100644
  
  The Docker workflow publishes the standard `production` target for Linux AMD64
 diff --git a/packages/plugins/sandbox-providers/kubernetes/README.md b/packages/plugins/sandbox-providers/kubernetes/README.md
-index 19d28ab6..7d74027b 100644
+index 19d28ab6..6833365f 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/README.md
 +++ b/packages/plugins/sandbox-providers/kubernetes/README.md
 @@ -2,14 +2,14 @@
@@ -150,7 +151,7 @@ index 19d28ab6..7d74027b 100644
  First-party Paperclip sandbox-provider plugin for Kubernetes.
  
 -**Alpha:** the default backend (`sandbox-cr`) is built on `kubernetes-sigs/agent-sandbox` v1alpha1 — expect breaking changes as that CRD evolves toward Beta. A stable fallback backend (`job`, using `batch/v1` Job) is available for clusters without agent-sandbox installed, but it does NOT support multi-command exec (paperclip-server's adapter-install pattern requires sandbox-cr).
-+**Beta:** the default backend (`sandbox-cr`) is built on `kubernetes-sigs/agent-sandbox` v1beta1. A stable fallback backend (`job`, using `batch/v1` Job) is available for clusters without agent-sandbox installed, but it does NOT support multi-command exec (paperclip-server's adapter-install pattern requires sandbox-cr).
++**Beta:** the default backend (`sandbox-cr`) is built on `kubernetes-sigs/agent-sandbox` v1alpha1 or v1beta1. A stable fallback backend (`job`, using `batch/v1` Job) is available for clusters without agent-sandbox installed, but it does NOT support multi-command exec (paperclip-server's adapter-install pattern requires sandbox-cr).
  
  ## Prerequisites
  
@@ -158,7 +159,7 @@ index 19d28ab6..7d74027b 100644
  
  1. A Kubernetes cluster running k8s 1.27+
 -2. [`kubernetes-sigs/agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox) controller installed in the cluster (alpha — installs the `sandboxes.agents.x-k8s.io/v1alpha1` CRD and controller)
-+2. [`kubernetes-sigs/agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox) controller installed in the cluster (installs the `sandboxes.agents.x-k8s.io/v1beta1` CRD and controller)
++2. [`kubernetes-sigs/agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox) controller installed in the cluster (serves `sandboxes.agents.x-k8s.io` at the selected API version)
  3. Paperclip-server running with access to the cluster (in-cluster via `inCluster: true` or external via `kubeconfig`)
  
  ### For `job` backend (stable fallback)
@@ -171,30 +172,45 @@ index 19d28ab6..7d74027b 100644
  | `job` | No | Stable | No | Nothing beyond k8s 1.27+ |
  
 -**`sandbox-cr` (default):** Creates a `Sandbox` CR (`agents.x-k8s.io/v1alpha1`) whose controller provisions a long-lived pod running `sleep infinity`. paperclip-server execs individual commands into the running pod — this is the multi-command adapter-install pattern. When you `releaseLease`, the Sandbox CR is deleted and the controller tears down the pod.
-+**`sandbox-cr` (default):** Creates a `Sandbox` CR (`agents.x-k8s.io/v1beta1`) whose controller provisions a long-lived pod running `sleep infinity`. paperclip-server execs individual commands into the running pod — this is the multi-command adapter-install pattern. When you `releaseLease`, the Sandbox CR is deleted and the controller tears down the pod.
++**`sandbox-cr` (default):** Creates a `Sandbox` CR (`agents.x-k8s.io`, at the selected version) whose controller provisions a long-lived pod running `sleep infinity`. paperclip-server execs individual commands into the running pod — this is the multi-command adapter-install pattern. When you `releaseLease`, the Sandbox CR is deleted and the controller tears down the pod.
  
  **`job` (stable fallback):** Creates a `batch/v1` Job. The container entrypoint runs once and exits — no multi-command exec possible. Use this when you cannot install agent-sandbox, or when you need strictly stable Kubernetes APIs. Note: paperclip-server's adapter-install pattern will not work in job mode.
  
-@@ -60,7 +60,7 @@ Common optional fields:
+@@ -60,7 +60,8 @@ Common optional fields:
  
  | Field | Default | Purpose |
  |---|---|---|
 -| `backend` | `"sandbox-cr"` | `sandbox-cr` (alpha, requires agent-sandbox controller) or `job` (stable, one-shot entrypoint). |
 +| `backend` | `"sandbox-cr"` | `sandbox-cr` (requires the Agent Sandbox v1beta1 controller) or `job` (stable, one-shot entrypoint). |
++| `sandboxApiVersion` | Plugin default, then `v1beta1` | Select `v1alpha1` or `v1beta1` for the Sandbox CR backend. Ignored by the Job backend. |
  | `adapterType` | `"claude_local"` | One of the supported adapter types (claude_local, codex_local, gemini_local, cursor_local, opencode_local, pi_local). Determines runtime image + env keys + egress allow-list. |
  | `namespacePrefix` | `"paperclip-"` | Prefix for the per-company tenant namespace. |
  | `companySlug` | derived from companyId | Override the auto-derived company slug. |
-@@ -113,7 +113,7 @@ NetworkPolicy      paperclip-egress-allow         (DNS + paperclip-server callba
+@@ -94,6 +95,13 @@ Keep provider-level egress defaults narrow, then grant only the destinations a t
+ 
+ The provider creates a workload-owned policy selected by the task run label, so the additional destinations do not become reachable from other concurrent agent pods. Cilium mode enforces FQDNs directly. Standard NetworkPolicy mode cannot express FQDNs, so an FQDN grant permits public IPv4 TCP 80/443 for that run while excluding private, loopback, link-local, CGNAT, and multicast ranges. Network failures that look policy-related include the grant path in stderr, and the sandbox exposes the effective policy through `PAPERCLIP_NETWORK_EGRESS_*` environment variables.
+ 
++In **Settings → Environments**, choose **Sandbox API version** for each
++Kubernetes environment. Leave it unset to inherit **Default Sandbox API version**
++from the selected company's Kubernetes plugin settings. New leases record the
++resolved version. A lease without recorded version uses the environment's
++explicit selection or `v1beta1` when unset; keep the original environment
++version configured until pre-upgrade leases are drained.
++
+ ## What gets created in your cluster
+ 
+ For each company that runs agents (created lazily on first dispatch):
+@@ -113,7 +121,7 @@ NetworkPolicy      paperclip-egress-allow         (DNS + paperclip-server callba
  For each agent run (sandbox-cr backend):
  
  ```
 -Sandbox CR         pc-{ulid}                       (agents.x-k8s.io/v1alpha1; explicit delete on release)
-+Sandbox CR         pc-{ulid}                       (agents.x-k8s.io/v1beta1; explicit delete on release)
++Sandbox CR         pc-{ulid}                       (agents.x-k8s.io; explicit delete on release)
  Pod                pc-{ulid}-{podSuffix}           (managed by Sandbox controller; torn down on CR delete)
  Secret             pc-{ulid}-env                   (owned by Sandbox CR; cascade-deleted)
  ```
 diff --git a/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml b/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml
-index 1cb9c96a..640b1e29 100644
+index 1cb9c96a..4eb97319 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml
 +++ b/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml
 @@ -17,6 +17,5 @@
@@ -205,7 +221,19 @@ index 1cb9c96a..640b1e29 100644
 -#   - kubernetes-sigs/agent-sandbox (when it reaches v1beta1) as an alternative
 -#     backend for warm pools / templates / pause-resume.
 +# Sandbox CR backend prerequisites:
-+#   - kubernetes-sigs/agent-sandbox controller serving agents.x-k8s.io/v1beta1.
++#   - kubernetes-sigs/agent-sandbox controller serving agents.x-k8s.io at the configured v1alpha1 or v1beta1 version.
+diff --git a/packages/plugins/sandbox-providers/kubernetes/package.json b/packages/plugins/sandbox-providers/kubernetes/package.json
+index 77b3dada..0d6ed200 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/package.json
++++ b/packages/plugins/sandbox-providers/kubernetes/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@paperclipai/plugin-kubernetes",
+-  "version": "0.1.0-alpha.1",
++  "version": "0.1.0-alpha.2",
+   "description": "Kubernetes sandbox provider plugin for Paperclip environments",
+   "license": "MIT",
+   "homepage": "https://github.com/paperclipai/paperclip",
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/kube-client.ts b/packages/plugins/sandbox-providers/kubernetes/src/kube-client.ts
 index d66a9fc4..4e0cf03e 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/kube-client.ts
@@ -243,19 +271,20 @@ index d66a9fc4..4e0cf03e 100644
 +    : error instanceof Error ? error.message : String(error);
 +}
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
-index 87e18aeb..cab8aec8 100644
+index 87e18aeb..a9b3176e 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
-@@ -16,7 +16,7 @@
+@@ -16,7 +16,8 @@
   * half-deleted leases.
   */
  
 -import type { KubeClients } from "./kube-client.js";
++import type { SandboxApiVersion } from "./sandbox-cr-api.js";
 +import { kubernetesErrorStatus, type KubeClients } from "./kube-client.js";
  import { deleteJob, findPodForJob, getJobStatus } from "./job-orchestrator.js";
  import {
    deleteSandboxCr,
-@@ -26,9 +26,7 @@ import {
+@@ -26,9 +27,7 @@ import {
  
  /** True when a Kubernetes API error means "resource not found" (HTTP 404). */
  export function isKubeNotFoundError(err: unknown): boolean {
@@ -266,42 +295,131 @@ index 87e18aeb..cab8aec8 100644
  }
  
  async function ignoreNotFound(promise: Promise<unknown>): Promise<void> {
+@@ -48,6 +47,7 @@ export interface ResumeCheckInput {
+   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
+   name: string;
+   backend: "sandbox-cr" | "job";
++  sandboxApiVersion?: SandboxApiVersion;
+   /** Bounded wait for an existing Sandbox pod to report Ready. */
+   readyTimeoutMs?: number;
+   pollMs?: number;
+@@ -72,7 +72,7 @@ export async function checkLeaseResumable(
+       await waitForSandboxReady(clients, input.namespace, input.name, {
+         timeoutMs: input.readyTimeoutMs ?? 30_000,
+         pollMs: input.pollMs ?? 1_000,
+-      });
++      }, input.sandboxApiVersion);
+     } catch (err) {
+       if (isKubeNotFoundError(err)) {
+         return { resumable: false, reason: "Sandbox CR no longer exists" };
+@@ -85,7 +85,7 @@ export async function checkLeaseResumable(
+ 
+     let podName: string | null;
+     try {
+-      podName = await findPodForSandbox(clients, input.namespace, input.name);
++      podName = await findPodForSandbox(clients, input.namespace, input.name, input.sandboxApiVersion);
+     } catch (err) {
+       // CR deleted between the readiness check and the pod lookup.
+       if (isKubeNotFoundError(err)) {
+@@ -154,6 +154,7 @@ export interface DestroyLeaseInput {
+   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
+   name: string;
+   backend: "sandbox-cr" | "job";
++  sandboxApiVersion?: SandboxApiVersion;
+   podName: string | null;
+   secretName: string | null;
+ }
+@@ -170,7 +171,7 @@ export async function destroyLeaseResources(
+   input: DestroyLeaseInput,
+ ): Promise<void> {
+   if (input.backend === "sandbox-cr") {
+-    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name));
++    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name, input.sandboxApiVersion));
+   } else {
+     await ignoreNotFound(deleteJob(clients, input.namespace, input.name));
+   }
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
-index c10ab84f..2bd07cde 100644
+index c10ab84f..977f7efd 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
-@@ -9,7 +9,7 @@ const manifest: PaperclipPluginManifestV1 = {
+@@ -1,7 +1,9 @@
+ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
+ 
++import { DEFAULT_SANDBOX_API_VERSION, SANDBOX_API_VERSIONS } from "./sandbox-cr-api.js";
++
+ const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
+-const PLUGIN_VERSION = "0.1.0-alpha.1";
++const PLUGIN_VERSION = "0.1.0-alpha.2";
+ 
+ const manifest: PaperclipPluginManifestV1 = {
+   id: PLUGIN_ID,
+@@ -9,20 +11,32 @@ const manifest: PaperclipPluginManifestV1 = {
    version: PLUGIN_VERSION,
    displayName: "Kubernetes Sandbox (alpha)",
    description:
 -    "Built on kubernetes-sigs/agent-sandbox (v1alpha1). ALPHA — expect breaking changes as the upstream CRD evolves. Falls back to stable batch/v1 Job mode for clusters without agent-sandbox installed. First-party Paperclip sandbox-provider plugin for Kubernetes.",
-+    "Built on kubernetes-sigs/agent-sandbox (v1beta1). Falls back to stable batch/v1 Job mode for clusters without agent-sandbox installed. First-party Paperclip sandbox-provider plugin for Kubernetes.",
++    "Built on kubernetes-sigs/agent-sandbox (v1alpha1 and v1beta1). Falls back to stable batch/v1 Job mode for clusters without agent-sandbox installed. First-party Paperclip sandbox-provider plugin for Kubernetes.",
    author: "Paperclip",
    categories: ["automation"],
    capabilities: ["environment.drivers.register"],
-@@ -22,7 +22,7 @@ const manifest: PaperclipPluginManifestV1 = {
+   entrypoints: {
+     worker: "./dist/worker.js",
+   },
++  instanceConfigSchema: {
++    type: "object",
++    properties: {
++      sandboxApiVersion: {
++        type: "string",
++        title: "Default Sandbox API version",
++        enum: [...SANDBOX_API_VERSIONS],
++        default: DEFAULT_SANDBOX_API_VERSION,
++        description: "Default for this company's Kubernetes environments. An environment can override it.",
++      },
++    },
++  },
+   environmentDrivers: [
+     {
+       driverKey: "kubernetes",
        kind: "sandbox_provider",
        displayName: "Kubernetes",
        description:
 -        "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, alpha) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
-+        "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, beta) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
++        "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
        configSchema: {
          type: "object",
          properties: {
-@@ -106,7 +106,7 @@ const manifest: PaperclipPluginManifestV1 = {
+@@ -102,11 +116,17 @@ const manifest: PaperclipPluginManifestV1 = {
+             description:
+               "The adapter type that Jobs in this environment will run (e.g. `claude_local`, `codex_local`). Defaults to `claude_local`. Each environment is bound to one adapter; create multiple environments for different adapters.",
+           },
++          sandboxApiVersion: {
++            type: "string",
++            title: "Sandbox API version",
++            enum: [...SANDBOX_API_VERSIONS],
++            description: "Version served by Agent Sandbox. Leave unset to use the plugin default. Job backend ignores this setting.",
++          },
+           backend: {
              type: "string",
              enum: ["sandbox-cr", "job"],
              description:
 -              "sandbox-cr (default, alpha — requires kubernetes-sigs/agent-sandbox installed) | job (stable fallback — batch/v1 Job, one-shot entrypoint, no multi-command exec)",
-+              "sandbox-cr (default, beta — requires kubernetes-sigs/agent-sandbox installed) | job (stable fallback — batch/v1 Job, one-shot entrypoint, no multi-command exec)",
++              "sandbox-cr (default — requires kubernetes-sigs/agent-sandbox installed) | job (stable fallback — batch/v1 Job, one-shot entrypoint, no multi-command exec)",
            },
          },
          anyOf: [
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
-index 8ae47de8..d03d0399 100644
+index 8ae47de8..4980424f 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
-@@ -23,10 +23,11 @@ import {
+@@ -1,6 +1,7 @@
+ import { randomBytes } from "node:crypto";
+ import { definePlugin } from "@paperclipai/plugin-sdk";
+ import type {
++  PluginConfigClient,
+   PluginEnvironmentAcquireLeaseParams,
+   PluginEnvironmentDestroyLeaseParams,
+   PluginEnvironmentExecuteParams,
+@@ -23,17 +24,18 @@ import {
    type KubernetesProviderConfig,
    type KubernetesLeaseMetadata,
  } from "./types.js";
@@ -310,11 +428,69 @@ index 8ae47de8..d03d0399 100644
  import { getAdapterDefaults, buildAdapterEnv, resolveRunAdapterType } from "./adapter-defaults.js";
  import { resolveImage } from "./image-allowlist.js";
  import { buildJobManifest } from "./pod-spec-builder.js";
-+import { SANDBOX_API_VERSION } from "./sandbox-cr-api.js";
++import { DEFAULT_SANDBOX_API_VERSION, SANDBOX_GROUP, SANDBOX_PLURAL, sandboxApiGroupVersion, sandboxApiVersionOf, type SandboxApiVersion } from "./sandbox-cr-api.js";
  import { buildSandboxCrManifest } from "./sandbox-cr-builder.js";
  import { ensureTenant } from "./tenant-orchestrator.js";
  import { createPerRunSecret } from "./secret-manager.js";
-@@ -266,8 +267,7 @@ const plugin = definePlugin({
+ import { FastUploadInterceptor } from "./upload-interceptor.js";
+ import { jobOrchestrator, JobTimeoutError } from "./job-orchestrator.js";
+ import {
+-  sandboxCrOrchestrator,
++  createSandboxCrOrchestrator,
+   SandboxCrTimeoutError,
+ } from "./sandbox-cr-orchestrator.js";
+ import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
+@@ -70,6 +72,20 @@ const DEFAULT_RESOURCE_QUOTA = {
+   limitsMemory: "40Gi",
+ };
+ 
++let pluginConfig: PluginConfigClient | undefined;
++
++async function versionForEnvironment(config: KubernetesProviderConfig, companyId: string): Promise<SandboxApiVersion> {
++  if (config.sandboxApiVersion) return config.sandboxApiVersion;
++  const defaults = await pluginConfig?.get(companyId);
++  return sandboxApiVersionOf(defaults?.sandboxApiVersion) ?? DEFAULT_SANDBOX_API_VERSION;
++}
++
++function versionForLease(config: KubernetesProviderConfig, metadata?: Record<string, unknown> | null): SandboxApiVersion {
++  return sandboxApiVersionOf(metadata?.sandboxApiVersion)
++    ?? config.sandboxApiVersion
++    ?? DEFAULT_SANDBOX_API_VERSION;
++}
++
+ function deriveTenantNamespace(config: KubernetesProviderConfig, companyId: string): string {
+   // TODO: future versions could thread companyName through AcquireLeaseParams
+   // to get a friendlier slug (e.g. "acme-corp") instead of the UUID-derived one.
+@@ -170,6 +186,7 @@ async function resolveSyncPodExec(
+   });
+   const clients = makeKubeClients(kc);
+   const timeoutMs = config.podActivityDeadlineSec * 1000;
++  const sandboxCrOrchestrator = createSandboxCrOrchestrator(versionForLease(config, lease.metadata));
+ 
+   // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
+   // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
+@@ -203,6 +220,7 @@ async function resolveSyncPodExec(
+ 
+ const plugin = definePlugin({
+   async setup(ctx) {
++    pluginConfig = ctx.config;
+     ctx.logger.info("Kubernetes sandbox provider plugin ready");
+   },
+ 
+@@ -260,21 +278,27 @@ const plugin = definePlugin({
+         kubeconfig: config.kubeconfig,
+       });
+       const clients = makeKubeClients(kc);
++      const sandboxApiVersion = config.backend === "sandbox-cr" ? await versionForEnvironment(config, params.companyId) : undefined;
++      if (sandboxApiVersion) {
++        const { resources } = await clients.custom.getAPIResources({ group: SANDBOX_GROUP, version: sandboxApiVersion });
++        if (!resources.some((resource) => resource.name === SANDBOX_PLURAL && resource.namespaced)) {
++          throw new Error(`The cluster does not serve Sandbox resources at ${sandboxApiGroupVersion(sandboxApiVersion)}.`);
++        }
++      }
+       // Reachability check: list pods in the tenant namespace. If the namespace
+       // doesn't exist yet this will throw a 404 which we treat as "reachable
+       // but namespace not provisioned" — still a successful probe.
        try {
          await clients.core.listNamespacedPod({ namespace });
        } catch (err) {
@@ -324,7 +500,15 @@ index 8ae47de8..d03d0399 100644
          if (code !== 404) throw err;
          // 404 means namespace doesn't exist yet — cluster is reachable.
        }
-@@ -283,7 +283,7 @@ const plugin = definePlugin({
+       return {
+         ok: true,
+         summary: `Kubernetes cluster reachable. Tenant namespace: ${namespace}.`,
+-        metadata: { namespace, provider: "kubernetes" },
++        metadata: { namespace, provider: "kubernetes", ...(sandboxApiVersion ? { sandboxApiVersion } : {}) },
+       };
+     } catch (err) {
+       return {
+@@ -283,7 +307,7 @@ const plugin = definePlugin({
          metadata: {
            namespace,
            provider: "kubernetes",
@@ -333,25 +517,83 @@ index 8ae47de8..d03d0399 100644
          },
        };
      }
-@@ -407,7 +407,7 @@ const plugin = definePlugin({
+@@ -367,12 +391,16 @@ const plugin = definePlugin({
+ 
+     // Pick the orchestrator and build the appropriate manifest based on backend.
+     const isSandboxCrBackend = config.backend === "sandbox-cr";
+-    const orchestrator = isSandboxCrBackend ? sandboxCrOrchestrator : jobOrchestrator;
++    const sandboxApiVersion = isSandboxCrBackend
++      ? await versionForEnvironment(config, params.companyId)
++      : DEFAULT_SANDBOX_API_VERSION;
++    const orchestrator = isSandboxCrBackend ? createSandboxCrOrchestrator(sandboxApiVersion) : jobOrchestrator;
+ 
+     const manifest = isSandboxCrBackend
+       ? buildSandboxCrManifest({
+           namespace,
+           sandboxName: jobName,
++          sandboxApiVersion,
+           adapterType: effectiveAdapterType,
+           image,
+           envSecretName: secretName,
+@@ -407,7 +435,7 @@ const plugin = definePlugin({
          runId: params.runId,
          workloadName: jobName,
          ownerReference: {
 -          apiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
-+          apiVersion: isSandboxCrBackend ? SANDBOX_API_VERSION : "batch/v1",
++          apiVersion: isSandboxCrBackend ? sandboxApiGroupVersion(sandboxApiVersion) : "batch/v1",
            kind: isSandboxCrBackend ? "Sandbox" : "Job",
            name: jobName,
            uid: ownerUid,
-@@ -438,7 +438,7 @@ const plugin = definePlugin({
+@@ -438,7 +466,7 @@ const plugin = definePlugin({
        secretName,
        runId: params.runId,
        ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
 -      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
-+      ownerApiVersion: isSandboxCrBackend ? SANDBOX_API_VERSION : "batch/v1",
++      ownerApiVersion: isSandboxCrBackend ? sandboxApiGroupVersion(sandboxApiVersion) : "batch/v1",
        ownerName: jobName,
        ownerUid,
        bootstrapToken,
-@@ -602,8 +602,7 @@ const plugin = definePlugin({
+@@ -454,6 +482,7 @@ const plugin = definePlugin({
+       secretName,
+       phase: "Pending",
+       backend: config.backend,
++      ...(isSandboxCrBackend ? { sandboxApiVersion } : {}),
+       scopedNetworkPolicyName,
+       scopedNetworkEgress,
+       // Native file sync streams over a pod exec; only the sandbox-cr backend
+@@ -493,10 +522,12 @@ const plugin = definePlugin({
+     });
+     const clients = makeKubeClients(kc);
+ 
++    const sandboxApiVersion = versionForLease(config, params.leaseMetadata);
+     const check = await checkLeaseResumable(clients, {
+       namespace,
+       name: params.providerLeaseId,
+       backend: leaseBackend,
++      sandboxApiVersion,
+       readyTimeoutMs: RESUME_READY_TIMEOUT_MS,
+       pollMs: RESUME_READY_POLL_MS,
+     });
+@@ -529,6 +560,7 @@ const plugin = definePlugin({
+       secretName,
+       phase: check.phase,
+       backend: leaseBackend,
++      ...(leaseBackend === "sandbox-cr" ? { sandboxApiVersion } : {}),
+       scopedNetworkPolicyName:
+         typeof params.leaseMetadata?.scopedNetworkPolicyName === "string"
+           ? params.leaseMetadata.scopedNetworkPolicyName
+@@ -590,7 +622,9 @@ const plugin = definePlugin({
+         ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
+         : config.backend;
+     const releaseOrchestrator =
+-      leaseBackend === "sandbox-cr" ? sandboxCrOrchestrator : jobOrchestrator;
++      leaseBackend === "sandbox-cr"
++        ? createSandboxCrOrchestrator(versionForLease(config, params.leaseMetadata))
++        : jobOrchestrator;
+ 
+     // Drop the FastUploadInterceptor associated with THIS lease (only).
+     // Each lease has its own interceptor instance via uploadInterceptorsByLease,
+@@ -602,8 +636,7 @@ const plugin = definePlugin({
        await releaseOrchestrator.release(clients, namespace, params.providerLeaseId);
      } catch (err) {
        // If the resource is already gone (404), that's fine.
@@ -361,7 +603,23 @@ index 8ae47de8..d03d0399 100644
        if (code !== 404) throw err;
      }
    },
-@@ -836,7 +835,7 @@ const plugin = definePlugin({
+@@ -648,6 +681,7 @@ const plugin = definePlugin({
+       namespace,
+       name: params.providerLeaseId,
+       backend: leaseBackend,
++      sandboxApiVersion: versionForLease(config, params.leaseMetadata),
+       podName,
+       secretName,
+     });
+@@ -694,6 +728,7 @@ const plugin = definePlugin({
+         : config.podActivityDeadlineSec * 1000;
+ 
+     if (leaseBackend === "sandbox-cr") {
++      const sandboxCrOrchestrator = createSandboxCrOrchestrator(versionForLease(config, lease.metadata));
+       // ── Sandbox-CR backend ──────────────────────────────────────────────────
+       // 1. Ensure the Sandbox pod is Ready (wait only on first exec for this lease).
+       // 2. Exec the command into the running pod.
+@@ -836,7 +871,7 @@ const plugin = definePlugin({
                exitCode: null,
                timedOut: true,
                stdout: "",
@@ -370,7 +628,7 @@ index 8ae47de8..d03d0399 100644
                metadata: {
                  provider: "kubernetes",
                  backend: "sandbox-cr",
-@@ -906,7 +905,7 @@ const plugin = definePlugin({
+@@ -906,7 +941,7 @@ const plugin = definePlugin({
            exitCode: null,
            timedOut: true,
            stdout: "",
@@ -447,38 +705,51 @@ index fd4c574b..6bc3a6d2 100644
      );
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-api.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-api.ts
 new file mode 100644
-index 00000000..40923af6
+index 00000000..56ddd69c
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-api.ts
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,13 @@
 +export const SANDBOX_GROUP = "agents.x-k8s.io";
-+export const SANDBOX_VERSION = "v1beta1";
-+export const SANDBOX_API_VERSION = `${SANDBOX_GROUP}/${SANDBOX_VERSION}`;
++export const SANDBOX_API_VERSIONS = ["v1alpha1", "v1beta1"] as const;
++export type SandboxApiVersion = (typeof SANDBOX_API_VERSIONS)[number];
++export const DEFAULT_SANDBOX_API_VERSION: SandboxApiVersion = "v1beta1";
++
++export function sandboxApiVersionOf(value: unknown): SandboxApiVersion | undefined {
++  return SANDBOX_API_VERSIONS.find((version) => version === value);
++}
++
++export function sandboxApiGroupVersion(version: SandboxApiVersion): string {
++  return `${SANDBOX_GROUP}/${version}`;
++}
 +export const SANDBOX_PLURAL = "sandboxes";
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
-index 59682ccb..daf266ae 100644
+index 59682ccb..728e36c0 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
-@@ -16,6 +16,8 @@
+@@ -16,9 +16,12 @@
   * release path is explicit delete via sandboxCrOrchestrator.release().
   */
  
-+import { SANDBOX_API_VERSION } from "./sandbox-cr-api.js";
++import { DEFAULT_SANDBOX_API_VERSION, sandboxApiGroupVersion, type SandboxApiVersion } from "./sandbox-cr-api.js";
 +
  export interface BuildSandboxCrManifestInput {
    namespace: string;
    sandboxName: string;
-@@ -40,7 +42,7 @@ export function buildSandboxCrManifest(
++  sandboxApiVersion?: SandboxApiVersion;
+   adapterType: string;
+   image: string;
+   envSecretName: string;
+@@ -40,7 +43,7 @@ export function buildSandboxCrManifest(
      "paperclip.io/role": "agent",
    };
    return {
 -    apiVersion: "agents.x-k8s.io/v1alpha1",
-+    apiVersion: SANDBOX_API_VERSION,
++    apiVersion: sandboxApiGroupVersion(input.sandboxApiVersion ?? DEFAULT_SANDBOX_API_VERSION),
      kind: "Sandbox",
      metadata: {
        name: input.sandboxName,
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts
-index b38062e5..ac7b6c10 100644
+index b38062e5..755475a2 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts
 @@ -1,6 +1,6 @@
@@ -500,11 +771,11 @@ index b38062e5..ac7b6c10 100644
 -const SANDBOX_GROUP = "agents.x-k8s.io";
 -const SANDBOX_VERSION = "v1alpha1";
 -const SANDBOX_PLURAL = "sandboxes";
-+import { SANDBOX_GROUP, SANDBOX_VERSION, SANDBOX_PLURAL } from "./sandbox-cr-api.js";
++import { DEFAULT_SANDBOX_API_VERSION, SANDBOX_GROUP, SANDBOX_PLURAL, type SandboxApiVersion } from "./sandbox-cr-api.js";
  
  export class SandboxCrTimeoutError extends Error {
    constructor(namespace: string, name: string, timeoutMs: number) {
-@@ -41,57 +39,33 @@ function sleep(ms: number): Promise<void> {
+@@ -41,67 +39,44 @@ function sleep(ms: number): Promise<void> {
    return new Promise((resolve) => setTimeout(resolve, ms));
  }
  
@@ -587,7 +858,45 @@ index b38062e5..ac7b6c10 100644
  }
  
  export async function createSandboxCr(
-@@ -147,6 +121,15 @@ export async function findPodForSandbox(
+   clients: KubeClients,
+   namespace: string,
+   manifest: Record<string, unknown>,
++  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
+ ): Promise<{ uid: string }> {
+   const result = await clients.custom.createNamespacedCustomObject({
+     group: SANDBOX_GROUP,
+-    version: SANDBOX_VERSION,
++    version,
+     namespace,
+     plural: SANDBOX_PLURAL,
+     body: manifest,
+@@ -115,10 +90,11 @@ export async function getSandboxCrStatus(
+   clients: KubeClients,
+   namespace: string,
+   name: string,
++  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
+ ): Promise<SandboxStatus> {
+   const result = await clients.custom.getNamespacedCustomObject({
+     group: SANDBOX_GROUP,
+-    version: SANDBOX_VERSION,
++    version,
+     namespace,
+     plural: SANDBOX_PLURAL,
+     name,
+@@ -136,17 +112,27 @@ export async function findPodForSandbox(
+   clients: KubeClients,
+   namespace: string,
+   name: string,
++  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
+ ): Promise<string | null> {
+   // Primary: read status.podName from the Sandbox CR
+   const cr = await clients.custom.getNamespacedCustomObject({
+     group: SANDBOX_GROUP,
+-    version: SANDBOX_VERSION,
++    version,
+     namespace,
+     plural: SANDBOX_PLURAL,
+     name,
    }) as Record<string, unknown>;
  
    const status = (cr.status as Record<string, unknown>) ?? {};
@@ -603,7 +912,35 @@ index b38062e5..ac7b6c10 100644
    const podName = status.podName as string | undefined;
    if (podName && podName.trim().length > 0) {
      return podName;
-@@ -265,24 +248,14 @@ export async function waitForSandboxReady(
+@@ -224,10 +210,11 @@ export async function deleteSandboxCr(
+   clients: KubeClients,
+   namespace: string,
+   name: string,
++  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
+ ): Promise<void> {
+   await clients.custom.deleteNamespacedCustomObject({
+     group: SANDBOX_GROUP,
+-    version: SANDBOX_VERSION,
++    version,
+     namespace,
+     plural: SANDBOX_PLURAL,
+     name,
+@@ -252,6 +239,7 @@ export async function waitForSandboxReady(
+     timeoutMs: 120_000,
+     pollMs: 2000,
+   },
++  version: SandboxApiVersion = DEFAULT_SANDBOX_API_VERSION,
+ ): Promise<SandboxStatus> {
+   const deadline = Date.now() + opts.timeoutMs;
+   const pollMs = opts.pollMs ?? 2000;
+@@ -259,30 +247,20 @@ export async function waitForSandboxReady(
+   while (Date.now() < deadline) {
+     const cr = await clients.custom.getNamespacedCustomObject({
+       group: SANDBOX_GROUP,
+-      version: SANDBOX_VERSION,
++      version,
+       namespace,
+       plural: SANDBOX_PLURAL,
        name,
      }) as Record<string, unknown>;
  
@@ -633,6 +970,28 @@ index b38062e5..ac7b6c10 100644
        // A Sandbox being torn down will never transition to Ready. Polling
        // until the deadline would burn the full timeoutMs (potentially
        // 30+ minutes) before throwing a generic timeout. Fail fast instead
+@@ -306,11 +284,13 @@ export async function waitForSandboxReady(
+  * "pod is up and Ready to exec into" — NOT "workload finished". The actual
+  * command execution and its completion is handled by execInPod().
+  */
+-export const sandboxCrOrchestrator: SandboxOrchestrator = {
+-  claim: createSandboxCr,
+-  getStatus: getSandboxCrStatus,
+-  findPod: findPodForSandbox,
+-  streamLogs: streamSandboxLogs,
+-  release: deleteSandboxCr,
+-  waitForCompletion: waitForSandboxReady,
+-};
++export function createSandboxCrOrchestrator(version: SandboxApiVersion): SandboxOrchestrator {
++  return {
++    claim: (clients, namespace, manifest) => createSandboxCr(clients, namespace, manifest, version),
++    getStatus: (clients, namespace, name) => getSandboxCrStatus(clients, namespace, name, version),
++    findPod: (clients, namespace, name) => findPodForSandbox(clients, namespace, name, version),
++    streamLogs: streamSandboxLogs,
++    release: (clients, namespace, name) => deleteSandboxCr(clients, namespace, name, version),
++    waitForCompletion: (clients, namespace, name, opts) => waitForSandboxReady(clients, namespace, name, opts, version),
++  };
++}
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/tenant-orchestrator.ts b/packages/plugins/sandbox-providers/kubernetes/src/tenant-orchestrator.ts
 index 8b8845e3..9243b66c 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/tenant-orchestrator.ts
@@ -662,20 +1021,76 @@ index 8b8845e3..9243b66c 100644
  
  // Two concurrent lease acquisitions for a brand-new tenant can both observe
 diff --git a/packages/plugins/sandbox-providers/kubernetes/src/types.ts b/packages/plugins/sandbox-providers/kubernetes/src/types.ts
-index e39ccac7..de3664d0 100644
+index e39ccac7..1e8f8a64 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/src/types.ts
 +++ b/packages/plugins/sandbox-providers/kubernetes/src/types.ts
-@@ -56,8 +56,8 @@ export const kubernetesProviderConfigSchema = z
+@@ -2,6 +2,8 @@ import { z } from "zod";
+ import { adapterRegistrySchema } from "./adapter-registry.js";
+ import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
+ 
++import { SANDBOX_API_VERSIONS, type SandboxApiVersion } from "./sandbox-cr-api.js";
++
+ const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
+ 
+ export const kubernetesProviderConfigSchema = z
+@@ -56,8 +58,8 @@ export const kubernetesProviderConfigSchema = z
      /**
       * The sandbox backend to use.
       *
 -     * - `"sandbox-cr"` (default, alpha) — uses the kubernetes-sigs/agent-sandbox
 -     *   Sandbox CRD (agents.x-k8s.io/v1alpha1). Creates a long-lived pod that
-+     * - `"sandbox-cr"` (default, beta) — uses the kubernetes-sigs/agent-sandbox
-+     *   Sandbox CRD (agents.x-k8s.io/v1beta1). Creates a long-lived pod that
++     * - `"sandbox-cr"` (default) — uses the kubernetes-sigs/agent-sandbox
++     *   Sandbox CRD (agents.x-k8s.io). Creates a long-lived pod that
       *   paperclip-server can exec into for multi-command adapter-install workflows.
       *   Requires the agent-sandbox controller to be installed in the cluster.
       *
+@@ -66,6 +68,7 @@ export const kubernetesProviderConfigSchema = z
+      *   installed, or when you need stable (non-alpha) k8s APIs.
+      */
+     backend: z.enum(["sandbox-cr", "job"]).default("sandbox-cr"),
++    sandboxApiVersion: z.enum(SANDBOX_API_VERSIONS).optional(),
+   })
+   .refine(
+     (cfg) => cfg.inCluster || cfg.kubeconfig,
+@@ -90,6 +93,7 @@ export interface KubernetesLeaseMetadata {
+   phase: "Pending" | "Running" | "Succeeded" | "Failed";
+   /** Which backend provisioned this lease. */
+   backend: "sandbox-cr" | "job";
++  sandboxApiVersion?: SandboxApiVersion;
+   scopedNetworkPolicyName: string | null;
+   scopedNetworkEgress: {
+     allowFqdns: string[];
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/integration/end-to-end-run.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/integration/end-to-end-run.test.ts
+index 44f57728..fd4d56e0 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/integration/end-to-end-run.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/integration/end-to-end-run.test.ts
+@@ -23,7 +23,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
+ import plugin from "../../src/plugin.js";
+ import { createKubeConfig } from "../../src/kube-client.js";
+ import { execInPod } from "../../src/pod-exec.js";
+-import { sandboxCrOrchestrator } from "../../src/sandbox-cr-orchestrator.js";
++import { createSandboxCrOrchestrator } from "../../src/sandbox-cr-orchestrator.js";
+ import { deleteNamespaceIfExists, kubectl, readKindKubeconfig } from "./_kind-harness.js";
+ 
+ const NAMESPACE = "paperclip-spike-e2e";
+@@ -155,7 +155,7 @@ describe("plugin-kubernetes end-to-end", () => {
+       const { makeKubeClients } = await import("../../src/kube-client.js");
+       const clients = makeKubeClients(kc);
+ 
+-      await sandboxCrOrchestrator.waitForCompletion(
++      await createSandboxCrOrchestrator("v1beta1").waitForCompletion(
+         clients,
+         NAMESPACE,
+         providerLeaseId,
+@@ -163,7 +163,7 @@ describe("plugin-kubernetes end-to-end", () => {
+       );
+ 
+       // Resolve the pod name
+-      const podName = await sandboxCrOrchestrator.findPod(
++      const podName = await createSandboxCrOrchestrator("v1beta1").findPod(
+         clients,
+         NAMESPACE,
+         providerLeaseId,
 diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/lease-lifecycle.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/lease-lifecycle.test.ts
 index af0875ff..c50ec8da 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/test/unit/lease-lifecycle.test.ts
@@ -689,6 +1104,101 @@ index af0875ff..c50ec8da 100644
  const SANDBOX_PLURAL = "sandboxes";
  
  function notFound(): Error {
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
+index 7ad0ca48..01d05146 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts
+@@ -4,7 +4,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
+ // fake API clients instead of a real cluster. h.clients is swapped per test.
+ const h = vi.hoisted(() => ({ clients: {} as Record<string, unknown> }));
+ 
+-vi.mock("../../src/kube-client.js", () => ({
++vi.mock("../../src/kube-client.js", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("../../src/kube-client.js")>()),
+   createKubeConfig: vi.fn(() => ({})),
+   makeKubeClients: vi.fn(() => h.clients),
+ }));
+@@ -43,6 +44,30 @@ beforeEach(() => {
+   h.clients = {};
+ });
+ 
++it("probes the plugin default unless the environment explicitly selects a version", async () => {
++  const getConfig = vi.fn().mockResolvedValue({ sandboxApiVersion: "v1alpha1" });
++  await plugin.definition.setup!({
++    config: { get: getConfig },
++    logger: { info: vi.fn() },
++  } as never);
++  const discovery = vi.fn().mockResolvedValue({ resources: [{ name: "sandboxes", namespaced: true }] });
++  h.clients = { custom: { getAPIResources: discovery }, core: { listNamespacedPod: vi.fn().mockResolvedValue({}) } };
++  const params = { driverKey: "kubernetes", companyId: "acme", environmentId: "env-1", config: CONFIG };
++
++  const inherited = await plugin.definition.onEnvironmentProbe!(params);
++  expect(inherited).toMatchObject({ ok: true, metadata: { sandboxApiVersion: "v1alpha1" } });
++  expect(getConfig).toHaveBeenCalledWith("acme");
++  expect(discovery).toHaveBeenLastCalledWith({ group: "agents.x-k8s.io", version: "v1alpha1" });
++
++  discovery.mockResolvedValueOnce({ resources: [] });
++  const explicit = await plugin.definition.onEnvironmentProbe!({
++    ...params, config: { ...CONFIG, sandboxApiVersion: "v1beta1" },
++  });
++  expect(explicit).toMatchObject({ ok: false, metadata: { error: expect.stringContaining("agents.x-k8s.io/v1beta1") } });
++  expect(discovery).toHaveBeenLastCalledWith({ group: "agents.x-k8s.io", version: "v1beta1" });
++  expect(getConfig).toHaveBeenCalledTimes(1);
++});
++
+ describe("onEnvironmentResumeLease", () => {
+   it("is implemented (Daytona feature parity)", () => {
+     expect(plugin.definition.onEnvironmentResumeLease).toBeTypeOf("function");
+@@ -87,6 +112,28 @@ describe("onEnvironmentResumeLease", () => {
+     );
+   });
+ 
++  it("uses the recorded alpha version after the environment switches to beta", async () => {
++    const get = vi.fn().mockResolvedValue(readySandboxCr("pc-abc-pod"));
++    const remove = vi.fn().mockResolvedValue({});
++    h.clients = {
++      custom: { getNamespacedCustomObject: get, deleteNamespacedCustomObject: remove },
++      core: { readNamespacedPod: vi.fn().mockResolvedValue({ status: { phase: "Running" } }) },
++    };
++    const params = {
++      driverKey: "kubernetes",
++      companyId: "acme",
++      environmentId: "env-1",
++      config: { ...CONFIG, sandboxApiVersion: "v1beta1" },
++      providerLeaseId: "pc-abc",
++      leaseMetadata: leaseMetadata({ sandboxApiVersion: "v1alpha1" }),
++    };
++    const lease = await plugin.definition.onEnvironmentResumeLease!(params);
++    expect(lease.metadata?.sandboxApiVersion).toBe("v1alpha1");
++    expect(get).toHaveBeenCalledWith(expect.objectContaining({ version: "v1alpha1" }));
++    await plugin.definition.onEnvironmentReleaseLease!(params);
++    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ version: "v1alpha1" }));
++  });
++
+   it("flags a resumed job-backend lease as native-sync-unsupported so the server keeps the base64 fallback", async () => {
+     h.clients = {
+       batch: {
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin.test.ts
+index 00bdad6f..3a7011d1 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/plugin.test.ts
+@@ -1,3 +1,4 @@
++import manifest from "../../src/manifest.js";
+ import { describe, it, expect } from "vitest";
+ import plugin from "../../src/plugin.js";
+ 
+@@ -129,3 +130,11 @@ describe("plugin", () => {
+     ).rejects.toThrow(/only supported on the sandbox-cr backend/);
+   });
+ });
++
++it("advertises both API versions in the environment and plugin configuration forms", () => {
++  const environmentSchema = manifest.environmentDrivers?.[0]?.configSchema as { properties?: Record<string, unknown> } | undefined;
++  const pluginSchema = manifest.instanceConfigSchema as { properties?: Record<string, unknown> } | undefined;
++  const options = ["v1alpha1", "v1beta1"];
++  expect(environmentSchema?.properties?.sandboxApiVersion).toMatchObject({ enum: options });
++  expect(pluginSchema?.properties?.sandboxApiVersion).toMatchObject({ enum: options, default: "v1beta1" });
++});
 diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-exec.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-exec.test.ts
 index 65a2cf0e..252892be 100644
 --- a/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-exec.test.ts
