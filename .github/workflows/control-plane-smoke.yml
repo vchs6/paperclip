@@ -50,7 +50,7 @@ jobs:
           '
           for attempt in $(seq 1 30); do
             status=$(docker exec smoke-postgres psql -U paperclip -d paperclip -Atc "select status from plugins where plugin_key = 'paperclip.kubernetes-sandbox-provider'")
-            if [ "$status" = ready ]; then exit 0; fi
+            if [ "$status" = ready ] && docker logs smoke-paperclip 2>&1 | grep -F 'Kubernetes sandbox provider plugin ready' >/dev/null; then exit 0; fi
             sleep 2
           done
           exit 1
