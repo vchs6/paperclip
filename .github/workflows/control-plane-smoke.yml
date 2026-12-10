@@ -38,7 +38,10 @@ jobs:
           asset=$(sed -nE 's/.*src="(\/tools\/paperclip\/assets\/[^"]+\.js)".*/\1/p' /tmp/paperclip-page.html | head -1)
           test -n "$asset"
           curl -fsS "http://127.0.0.1:3100$asset" -o /dev/null
-          curl -fsS "$base/api/auth/get-session" -o /dev/null
+          session_status=$(curl -sS -o /tmp/paperclip-session.json -w '%{http_code}' "$base/api/auth/get-session")
+          echo "Unauthenticated session status: $session_status"
+          test "$session_status" = 200 || test "$session_status" = 401
+          jq -e '. == null or type == "object"' /tmp/paperclip-session.json
           docker exec smoke-paperclip node --input-type=module -e '
             const manifest = (await import("./packages/plugins/sandbox-providers/kubernetes/dist/manifest.js")).default;
             const plugin = (await import("./packages/plugins/sandbox-providers/kubernetes/dist/plugin.js")).default;
