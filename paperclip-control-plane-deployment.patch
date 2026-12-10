@@ -1490,6 +1490,35 @@ index 79485306..76391c75 100644
        target,
        ws: true,
        configure: (proxy) => {
+diff --git a/ui/src/lib/vite-issue-detail-preload.test.ts b/ui/src/lib/vite-issue-detail-preload.test.ts
+index 712d4b64..7600edb4 100644
+--- a/ui/src/lib/vite-issue-detail-preload.test.ts
++++ b/ui/src/lib/vite-issue-detail-preload.test.ts
+@@ -3,8 +3,12 @@ import { expect, it } from "vitest";
+ import { preloadIssueDetail } from "./vite-issue-detail-preload";
+ import { EARLY_CHAT_BOOTSTRAP_GLOBAL, TASK_COLLECTION_PAINTED_EVENT } from "./issue-detail-preload-events";
+ 
+-function bootstrap(pathname: string, imports: Record<string, string[]> = {}, responseOk = true, cacheControl = "public, max-age=31536000, immutable") {
+-  const hook = preloadIssueDetail().transformIndexHtml;
++function bootstrap(pathname: string, imports: Record<string, string[]> = {}, responseOk = true, cacheControl = "public, max-age=31536000, immutable", base = "/") {
++  const plugin = preloadIssueDetail();
++  const config = plugin.configResolved;
++  if (typeof config !== "function") throw new Error("Missing Vite config hook");
++  config.call({} as never, { base } as never);
++  const hook = plugin.transformIndexHtml;
+   if (typeof hook !== "function") throw new Error("Missing HTML transform");
+   const tags = hook.call({} as never, "", { bundle: { detail: {
+     type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"],
+@@ -94,3 +98,9 @@ it.each(["/PAP/chats/helper", "/PAP/issues", "/PAP/issues/all", "/PAP/inbox/mine
+   expect(page.fetches.filter(([url]) => String(url).includes("chat-bootstrap"))).toEqual([]);
+   expect(page.win[EARLY_CHAT_BOOTSTRAP_GLOBAL]).toBeUndefined();
+ });
++
++it("uses a nested deployment prefix for deep links, dynamic chunks, and early API requests", () => {
++  const page = bootstrap("/tools/paperclip/PAP/issues/PAP-1", {}, true, undefined, "/tools/paperclip/");
++  expect(page.links.map(link => link.href)).toEqual(["/tools/paperclip/assets/issue-detail-fixture.js"]);
++  expect(page.fetches[0]?.[0]).toBe("/tools/paperclip/api/issues/PAP-1/chat-bootstrap");
++});
 diff --git a/ui/src/lib/vite-issue-detail-preload.ts b/ui/src/lib/vite-issue-detail-preload.ts
 index e8f0b64d..2e5cfda9 100644
 --- a/ui/src/lib/vite-issue-detail-preload.ts
