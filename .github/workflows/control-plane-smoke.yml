@@ -51,6 +51,49 @@ jobs:
             sleep 2
           done
           exit 1
+      - name: Run the bundled plugin against a kind cluster
+        run: |
+          kind create cluster --name paperclip-smoke --wait 3m
+          kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.13/sandbox.yaml
+          kubectl wait --for=condition=Established crd/sandboxes.agents.x-k8s.io --timeout=90s
+          kubectl -n agent-sandbox-system wait --for=condition=Available deployment --all --timeout=180s
+          docker build -t localhost/paperclip-smoke-agent:1 - <<'DOCKER'
+          FROM alpine:3.22
+          RUN apk add --no-cache tini
+          DOCKER
+          kind load docker-image --name paperclip-smoke localhost/paperclip-smoke-agent:1
+          docker exec -i smoke-paperclip node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const plugin = (await import("./packages/plugins/sandbox-providers/kubernetes/dist/plugin.js")).default.definition;
+            const params = {
+              driverKey: "kubernetes",
+              companyId: "00000000-0000-4000-8000-000000000001",
+              environmentId: "smoke",
+              runId: "smoke",
+              config: {
+                kubeconfig: readFileSync(0, "utf8"),
+                backend: "sandbox-cr",
+                sandboxApiVersion: "v1beta1",
+                adapters: [{ adapterType: "claude_local", runtimeImage: "localhost/paperclip-smoke-agent:1" }],
+              },
+            };
+            const probe = await plugin.onEnvironmentProbe(params);
+            assert.equal(probe.ok, true, JSON.stringify(probe));
+            const lease = await plugin.onEnvironmentAcquireLease(params);
+            try {
+              assert.equal(lease.metadata.sandboxApiVersion, "v1beta1");
+              const result = await plugin.onEnvironmentExecute({
+                ...params, lease, command: "/bin/echo", args: ["sandbox-smoke-ok"], timeoutMs: 180000,
+              });
+              assert.equal(result.exitCode, 0, JSON.stringify(result));
+              assert.match(result.stdout, /sandbox-smoke-ok/);
+            } finally {
+              await plugin.onEnvironmentReleaseLease({
+                ...params, providerLeaseId: lease.providerLeaseId, leaseMetadata: lease.metadata,
+              });
+            }
+          ' < "$HOME/.kube/config"
       - name: Print container diagnostics
         if: failure()
         run: docker logs smoke-paperclip 2>&1 || true
