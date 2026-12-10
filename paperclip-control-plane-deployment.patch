@@ -1,0 +1,1783 @@
+diff --git a/Dockerfile.control-plane b/Dockerfile.control-plane
+index c7b063ac..96980045 100644
+--- a/Dockerfile.control-plane
++++ b/Dockerfile.control-plane
+@@ -35,6 +35,7 @@ node scripts/record-build-inputs.mjs --finish
+ SH
+ 
+ ARG PAPERCLIP_BUILD_COMMIT
++ARG PAPERCLIP_BASE_PATH=""
+ RUN pnpm --filter @paperclipai/ui build \
+   && pnpm --filter @paperclipai/plugin-sdk build \
+   && PAPERCLIP_RUNNER_VENDOR_REQUIRE_CURRENT=1 PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build \
+@@ -42,10 +43,34 @@ RUN pnpm --filter @paperclipai/ui build \
+   && test -f server/dist-runtime/index.mjs \
+   && test -f ui/dist/index.html
+ 
++# Sandbox plugins install outside the root pnpm workspace.
++ARG PAPERCLIP_BUNDLED_PLUGINS="kubernetes"
++RUN <<'SH'
++set -eu
++for name in $PAPERCLIP_BUNDLED_PLUGINS; do
++  case "$name" in
++    ""|*[!a-z0-9-]*) echo "Invalid sandbox plugin: $name" >&2; exit 1 ;;
++  esac
++  dir="packages/plugins/sandbox-providers/$name"
++  test -f "$dir/package.json" || { echo "Unknown sandbox plugin: $name" >&2; exit 1; }
++  pnpm -C "$dir" install --ignore-workspace --no-lockfile
++  node --input-type=module -e 'import { linkSdkInto } from "./scripts/link-plugin-dev-sdk.mjs"; linkSdkInto(process.argv[1]);' "$dir"
++  pnpm -C "$dir" build
++  test -f "$dir/dist/manifest.js"
++  test -f "$dir/dist/worker.js"
++done
++SH
++
+ RUN <<'SH'
+ set -eu
+ find /app -type d -name node_modules -prune -exec rm -rf {} +
+ pnpm install --prod --offline --frozen-lockfile --ignore-scripts
++for name in $PAPERCLIP_BUNDLED_PLUGINS; do
++  dir="packages/plugins/sandbox-providers/$name"
++  pnpm -C "$dir" install --ignore-workspace --no-lockfile --prod --prefer-offline --ignore-scripts
++  node --input-type=module -e 'import { linkSdkInto } from "./scripts/link-plugin-dev-sdk.mjs"; linkSdkInto(process.argv[1]);' "$dir"
++  test -f "$dir/node_modules/@paperclipai/plugin-sdk/dist/index.js"
++done
+ rm -rf cli server/provider-assets server/dist/vendor/paperclip-runner/bin \
+   packages/paperclip-runner/provider-assets packages/paperclip-runner/dist/bin \
+   packages/paperclip-runner/runner/target docker/remote-runtimes
+@@ -83,7 +108,9 @@ RUN apt-get update \
+   && rm -rf /var/lib/apt/lists/* \
+   && install -d -o node -g node /paperclip
+ COPY --from=build --chown=node:node /app /app
++ARG PAPERCLIP_BASE_PATH=""
+ ENV NODE_ENV=production \
++    PAPERCLIP_BASE_PATH=${PAPERCLIP_BASE_PATH} \
+     HOME=/paperclip \
+     PAPERCLIP_HOME=/paperclip \
+     PAPERCLIP_INSTANCE_ID=default \
+diff --git a/doc/DOCKER.md b/doc/DOCKER.md
+index 77d3bb5e..e9780314 100644
+--- a/doc/DOCKER.md
++++ b/doc/DOCKER.md
+@@ -41,6 +41,81 @@ This avoids transpiling them through the tsx loader on every boot. To check a
+ build boots, run `scripts/server-boot-smoke.sh node server/dist-runtime/index.mjs`;
+ PR CI runs the same check after `pnpm build`.
+ 
++## Control-plane image
++
++```sh
++docker buildx build --load -f Dockerfile.control-plane -t paperclip-control-plane .
++docker run --rm -p 3100:3100 -v paperclip-data:/paperclip \
++  -e DATABASE_URL \
++  paperclip-control-plane
++```
++
++Set `DATABASE_URL` in your shell to a PostgreSQL connection string reachable
++from the container before running it. The server uses the external database
++for Paperclip state and runs its normal schema migration checks. The Dockerfile
++requires BuildKit.
++
++The target ships the Paperclip API and Web UI. Embedded PostgreSQL, agent
++executables, the local Runner daemon and provider packs are left out of the
++runtime image. For an externally hosted agent, select the `http` adapter and
++set its `url` to the agent endpoint, along with any required request headers.
++The external service handles execution. For a private-network HTTP agent,
++set `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST` to the endpoint's
++exact origin, such as `http://agent:8080`.
++
++The HTTP adapter needs no Runner provider pack. For other configurations
++that require a controller-owned pack, mount a compatible pack read-only and
++set `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` to its container path.
++The control plane retains a production-only pnpm install, including the
++adapter and protocol libraries loaded by the server. Build-time dependencies
++such as TypeScript and the test runner stay in the build stage. The workspace
++uses pnpm links between package-local `node_modules`
++directories and the root virtual store, so mounting just one of these paths
++does not provide a portable runtime dependency tree.
++
++### Subpath deployment and bundled plugins
++
++Build the standalone control-plane image from the repository root:
++
++```sh
++docker buildx build --load -f Dockerfile.control-plane \
++  --build-arg PAPERCLIP_BASE_PATH=/tools/paperclip \
++  --build-arg 'PAPERCLIP_BUNDLED_PLUGINS=kubernetes' \
++  -t paperclip-control-plane .
++```
++
++The base path is embedded in the browser bundle and becomes the server's
++default at runtime. Rebuild to change it. Route the prefix and WebSocket
++upgrades to Paperclip, preserving the request path. The root remains the
++default for builds without a prefix. For public authenticated deployments,
++configure the public auth origin and trusted proxy headers as usual.
++
++The Kubernetes plugin is rebuilt and bundled by default. This build argument
++accepts space-separated sandbox provider directory names, or an empty value
++to omit sandbox plugins. Each selected plugin is built from the checkout and
++shipped with its standalone production dependencies. The Kubernetes Sandbox
++backend requires the Agent Sandbox controller serving
++`agents.x-k8s.io/v1beta1`; the `batch/v1` Job backend is still available.
++
++### Remote lead and worker pool
++
++Configure the lead Agent with the `http` adapter and an endpoint on its
++external service. Give that service a Paperclip API identity authorized to
++create tasks, and have it enqueue unassigned tasks in a shared Channel.
++Run each Worker outside the control plane as a headless Agent with its own
++credentials and execution command:
++
++```sh
++pc tasks run --ready ops/work --as worker-1 -- /path/to/worker-command
++```
++
++Run the same command under each Worker's identity to process tasks in parallel.
++Paperclip grants a single active claim per task, and the CLI renews the claim
++during execution. Run the command repeatedly to keep draining the queue.
++Install the CLI and the execution command on the Worker hosts. See
++[Headless tutorials](HEADLESS-TUTORIALS.md) for agent setup and
++[Channels and queues](CHANNELS-AND-QUEUES.md) for claim expiry and retry behavior.
++
+ ## Standard images and downstream composition
+ 
+ The Docker workflow publishes the standard `production` target for Linux AMD64
+diff --git a/packages/plugins/sandbox-providers/kubernetes/README.md b/packages/plugins/sandbox-providers/kubernetes/README.md
+index 19d28ab6..7d74027b 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/README.md
++++ b/packages/plugins/sandbox-providers/kubernetes/README.md
+@@ -2,14 +2,14 @@
+ 
+ First-party Paperclip sandbox-provider plugin for Kubernetes.
+ 
+-**Alpha:** the default backend (`sandbox-cr`) is built on `kubernetes-sigs/agent-sandbox` v1alpha1 — expect breaking changes as that CRD evolves toward Beta. A stable fallback backend (`job`, using `batch/v1` Job) is available for clusters without agent-sandbox installed, but it does NOT support multi-command exec (paperclip-server's adapter-install pattern requires sandbox-cr).
++**Beta:** the default backend (`sandbox-cr`) is built on `kubernetes-sigs/agent-sandbox` v1beta1. A stable fallback backend (`job`, using `batch/v1` Job) is available for clusters without agent-sandbox installed, but it does NOT support multi-command exec (paperclip-server's adapter-install pattern requires sandbox-cr).
+ 
+ ## Prerequisites
+ 
+ ### For `sandbox-cr` backend (default, recommended)
+ 
+ 1. A Kubernetes cluster running k8s 1.27+
+-2. [`kubernetes-sigs/agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox) controller installed in the cluster (alpha — installs the `sandboxes.agents.x-k8s.io/v1alpha1` CRD and controller)
++2. [`kubernetes-sigs/agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox) controller installed in the cluster (installs the `sandboxes.agents.x-k8s.io/v1beta1` CRD and controller)
+ 3. Paperclip-server running with access to the cluster (in-cluster via `inCluster: true` or external via `kubeconfig`)
+ 
+ ### For `job` backend (stable fallback)
+@@ -35,10 +35,10 @@ The plugin supports two backend modes, selected via the `backend` config field:
+ 
+ | Backend | Default | Stability | Multi-command exec | Requires |
+ |---|---|---|---|---|
+-| `sandbox-cr` | Yes | Alpha | Yes | `kubernetes-sigs/agent-sandbox` controller |
++| `sandbox-cr` | Yes | Beta API | Yes | `kubernetes-sigs/agent-sandbox` controller |
+ | `job` | No | Stable | No | Nothing beyond k8s 1.27+ |
+ 
+-**`sandbox-cr` (default):** Creates a `Sandbox` CR (`agents.x-k8s.io/v1alpha1`) whose controller provisions a long-lived pod running `sleep infinity`. paperclip-server execs individual commands into the running pod — this is the multi-command adapter-install pattern. When you `releaseLease`, the Sandbox CR is deleted and the controller tears down the pod.
++**`sandbox-cr` (default):** Creates a `Sandbox` CR (`agents.x-k8s.io/v1beta1`) whose controller provisions a long-lived pod running `sleep infinity`. paperclip-server execs individual commands into the running pod — this is the multi-command adapter-install pattern. When you `releaseLease`, the Sandbox CR is deleted and the controller tears down the pod.
+ 
+ **`job` (stable fallback):** Creates a `batch/v1` Job. The container entrypoint runs once and exits — no multi-command exec possible. Use this when you cannot install agent-sandbox, or when you need strictly stable Kubernetes APIs. Note: paperclip-server's adapter-install pattern will not work in job mode.
+ 
+@@ -60,7 +60,7 @@ Common optional fields:
+ 
+ | Field | Default | Purpose |
+ |---|---|---|
+-| `backend` | `"sandbox-cr"` | `sandbox-cr` (alpha, requires agent-sandbox controller) or `job` (stable, one-shot entrypoint). |
++| `backend` | `"sandbox-cr"` | `sandbox-cr` (requires the Agent Sandbox v1beta1 controller) or `job` (stable, one-shot entrypoint). |
+ | `adapterType` | `"claude_local"` | One of the supported adapter types (claude_local, codex_local, gemini_local, cursor_local, opencode_local, pi_local). Determines runtime image + env keys + egress allow-list. |
+ | `namespacePrefix` | `"paperclip-"` | Prefix for the per-company tenant namespace. |
+ | `companySlug` | derived from companyId | Override the auto-derived company slug. |
+@@ -113,7 +113,7 @@ NetworkPolicy      paperclip-egress-allow         (DNS + paperclip-server callba
+ For each agent run (sandbox-cr backend):
+ 
+ ```
+-Sandbox CR         pc-{ulid}                       (agents.x-k8s.io/v1alpha1; explicit delete on release)
++Sandbox CR         pc-{ulid}                       (agents.x-k8s.io/v1beta1; explicit delete on release)
+ Pod                pc-{ulid}-{podSuffix}           (managed by Sandbox controller; torn down on CR delete)
+ Secret             pc-{ulid}-env                   (owned by Sandbox CR; cascade-deleted)
+ ```
+diff --git a/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml b/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml
+index 1cb9c96a..640b1e29 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml
++++ b/packages/plugins/sandbox-providers/kubernetes/manifests/operator-prerequisites.yaml
+@@ -17,6 +17,5 @@
+ #   - kata-containers with Firecracker hypervisor
+ #   - nested-virt-capable nodes
+ #
+-# Future backends (not currently required):
+-#   - kubernetes-sigs/agent-sandbox (when it reaches v1beta1) as an alternative
+-#     backend for warm pools / templates / pause-resume.
++# Sandbox CR backend prerequisites:
++#   - kubernetes-sigs/agent-sandbox controller serving agents.x-k8s.io/v1beta1.
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/kube-client.ts b/packages/plugins/sandbox-providers/kubernetes/src/kube-client.ts
+index d66a9fc4..4e0cf03e 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/kube-client.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/kube-client.ts
+@@ -42,3 +42,31 @@ export function makeKubeClients(kc: KubeConfig): KubeClients {
+     rbac: kc.makeApiClient(RbacAuthorizationV1Api),
+   };
+ }
++
++function readStatusBody(error: unknown): { code?: number; message?: string } | undefined {
++  if (!error || typeof error !== "object") return undefined;
++  const response = error as { body?: unknown; response?: { body?: unknown } };
++  let body = response.body ?? response.response?.body;
++  if (typeof body === "string") {
++    try {
++      body = JSON.parse(body);
++    } catch {
++      return undefined;
++    }
++  }
++  return body && typeof body === "object" ? body as { code?: number; message?: string } : undefined;
++}
++
++export function kubernetesErrorStatus(error: unknown): number | undefined {
++  if (!error || typeof error !== "object") return undefined;
++  const response = error as { code?: unknown; statusCode?: number; response?: { statusCode?: number } };
++  return (typeof response.code === "number" ? response.code : undefined)
++    ?? response.statusCode ?? response.response?.statusCode ?? readStatusBody(error)?.code;
++}
++
++export function kubernetesErrorMessage(error: unknown): string {
++  const message = readStatusBody(error)?.message;
++  return typeof message === "string" && message
++    ? message
++    : error instanceof Error ? error.message : String(error);
++}
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
+index 87e18aeb..cab8aec8 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/lease-lifecycle.ts
+@@ -16,7 +16,7 @@
+  * half-deleted leases.
+  */
+ 
+-import type { KubeClients } from "./kube-client.js";
++import { kubernetesErrorStatus, type KubeClients } from "./kube-client.js";
+ import { deleteJob, findPodForJob, getJobStatus } from "./job-orchestrator.js";
+ import {
+   deleteSandboxCr,
+@@ -26,9 +26,7 @@ import {
+ 
+ /** True when a Kubernetes API error means "resource not found" (HTTP 404). */
+ export function isKubeNotFoundError(err: unknown): boolean {
+-  const code = (err as { code?: number; statusCode?: number }).code
+-    ?? (err as { code?: number; statusCode?: number }).statusCode;
+-  return code === 404;
++  return kubernetesErrorStatus(err) === 404;
+ }
+ 
+ async function ignoreNotFound(promise: Promise<unknown>): Promise<void> {
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
+index c10ab84f..2bd07cde 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/manifest.ts
+@@ -9,7 +9,7 @@ const manifest: PaperclipPluginManifestV1 = {
+   version: PLUGIN_VERSION,
+   displayName: "Kubernetes Sandbox (alpha)",
+   description:
+-    "Built on kubernetes-sigs/agent-sandbox (v1alpha1). ALPHA — expect breaking changes as the upstream CRD evolves. Falls back to stable batch/v1 Job mode for clusters without agent-sandbox installed. First-party Paperclip sandbox-provider plugin for Kubernetes.",
++    "Built on kubernetes-sigs/agent-sandbox (v1beta1). Falls back to stable batch/v1 Job mode for clusters without agent-sandbox installed. First-party Paperclip sandbox-provider plugin for Kubernetes.",
+   author: "Paperclip",
+   categories: ["automation"],
+   capabilities: ["environment.drivers.register"],
+@@ -22,7 +22,7 @@ const manifest: PaperclipPluginManifestV1 = {
+       kind: "sandbox_provider",
+       displayName: "Kubernetes",
+       description:
+-        "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, alpha) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
++        "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, beta) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
+       configSchema: {
+         type: "object",
+         properties: {
+@@ -106,7 +106,7 @@ const manifest: PaperclipPluginManifestV1 = {
+             type: "string",
+             enum: ["sandbox-cr", "job"],
+             description:
+-              "sandbox-cr (default, alpha — requires kubernetes-sigs/agent-sandbox installed) | job (stable fallback — batch/v1 Job, one-shot entrypoint, no multi-command exec)",
++              "sandbox-cr (default, beta — requires kubernetes-sigs/agent-sandbox installed) | job (stable fallback — batch/v1 Job, one-shot entrypoint, no multi-command exec)",
+           },
+         },
+         anyOf: [
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
+index 8ae47de8..d03d0399 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/plugin.ts
+@@ -23,10 +23,11 @@ import {
+   type KubernetesProviderConfig,
+   type KubernetesLeaseMetadata,
+ } from "./types.js";
+-import { createKubeConfig, makeKubeClients } from "./kube-client.js";
++import { createKubeConfig, makeKubeClients, kubernetesErrorStatus, kubernetesErrorMessage } from "./kube-client.js";
+ import { getAdapterDefaults, buildAdapterEnv, resolveRunAdapterType } from "./adapter-defaults.js";
+ import { resolveImage } from "./image-allowlist.js";
+ import { buildJobManifest } from "./pod-spec-builder.js";
++import { SANDBOX_API_VERSION } from "./sandbox-cr-api.js";
+ import { buildSandboxCrManifest } from "./sandbox-cr-builder.js";
+ import { ensureTenant } from "./tenant-orchestrator.js";
+ import { createPerRunSecret } from "./secret-manager.js";
+@@ -266,8 +267,7 @@ const plugin = definePlugin({
+       try {
+         await clients.core.listNamespacedPod({ namespace });
+       } catch (err) {
+-        const code = (err as { code?: number; statusCode?: number }).code
+-          ?? (err as { code?: number; statusCode?: number }).statusCode;
++        const code = kubernetesErrorStatus(err);
+         if (code !== 404) throw err;
+         // 404 means namespace doesn't exist yet — cluster is reachable.
+       }
+@@ -283,7 +283,7 @@ const plugin = definePlugin({
+         metadata: {
+           namespace,
+           provider: "kubernetes",
+-          error: err instanceof Error ? err.message : String(err),
++          error: kubernetesErrorMessage(err),
+         },
+       };
+     }
+@@ -407,7 +407,7 @@ const plugin = definePlugin({
+         runId: params.runId,
+         workloadName: jobName,
+         ownerReference: {
+-          apiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
++          apiVersion: isSandboxCrBackend ? SANDBOX_API_VERSION : "batch/v1",
+           kind: isSandboxCrBackend ? "Sandbox" : "Job",
+           name: jobName,
+           uid: ownerUid,
+@@ -438,7 +438,7 @@ const plugin = definePlugin({
+       secretName,
+       runId: params.runId,
+       ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
+-      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
++      ownerApiVersion: isSandboxCrBackend ? SANDBOX_API_VERSION : "batch/v1",
+       ownerName: jobName,
+       ownerUid,
+       bootstrapToken,
+@@ -602,8 +602,7 @@ const plugin = definePlugin({
+       await releaseOrchestrator.release(clients, namespace, params.providerLeaseId);
+     } catch (err) {
+       // If the resource is already gone (404), that's fine.
+-      const code = (err as { code?: number; statusCode?: number }).code
+-        ?? (err as { code?: number; statusCode?: number }).statusCode;
++      const code = kubernetesErrorStatus(err);
+       if (code !== 404) throw err;
+     }
+   },
+@@ -836,7 +835,7 @@ const plugin = definePlugin({
+               exitCode: null,
+               timedOut: true,
+               stdout: "",
+-              stderr: `fast-upload flush failed: ${err instanceof Error ? err.message : String(err)}`,
++              stderr: `fast-upload flush failed: ${kubernetesErrorMessage(err)}`,
+               metadata: {
+                 provider: "kubernetes",
+                 backend: "sandbox-cr",
+@@ -906,7 +905,7 @@ const plugin = definePlugin({
+           exitCode: null,
+           timedOut: true,
+           stdout: "",
+-          stderr: appendNetworkEgressDenyHint(err instanceof Error ? err.message : String(err), scopedNetworkEgress),
++          stderr: appendNetworkEgressDenyHint(kubernetesErrorMessage(err), scopedNetworkEgress),
+           metadata: {
+             provider: "kubernetes",
+             backend: "sandbox-cr",
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/pod-exec.ts b/packages/plugins/sandbox-providers/kubernetes/src/pod-exec.ts
+index fd4c574b..6bc3a6d2 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/pod-exec.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/pod-exec.ts
+@@ -54,6 +54,20 @@ export function wrapCommandWithEnv(
+   return ["/bin/sh", "-c", `${exports} exec ${command.map(shQuote).join(" ")}`];
+ }
+ 
++function parseExecStatus(status: {
++  status?: string;
++  message?: string;
++  details?: { causes?: { reason?: string; message?: string }[] };
++}): { exitCode: number; diagnostic?: string } {
++  if (status.status === "Success") return { exitCode: 0 };
++  const message = status.details?.causes?.find((cause) => cause.reason === "ExitCode")?.message;
++  if (message && /^\d+$/.test(message)) {
++    const exitCode = Number(message);
++    if (exitCode >= 1 && exitCode <= 255) return { exitCode };
++  }
++  return { exitCode: 1, diagnostic: status.message };
++}
++
+ export async function execInPod(
+   kc: KubeConfig,
+   namespace: string,
+@@ -225,18 +239,9 @@ export async function execInPod(
+         stdinStream,
+         false, // tty=false: keep stdout/stderr on separate channels
+         (status) => {
+-          if (status.status === "Success") {
+-            pendingExitCode = 0;
+-          } else {
+-            const causes = status.details?.causes ?? [];
+-            const exitCodeCause = causes.find(
+-              (c: { reason?: string; message?: string }) =>
+-                c.reason === "ExitCode",
+-            );
+-            pendingExitCode = exitCodeCause?.message
+-              ? Number(exitCodeCause.message)
+-              : 1;
+-          }
++          const result = parseExecStatus(status);
++          pendingExitCode = result.exitCode;
++          if (result.diagnostic && !stderrData) stderrData = result.diagnostic;
+           tryFinish();
+         },
+       );
+@@ -406,15 +411,9 @@ export async function execInPodStreaming(
+       stdinStream,
+       false, // tty=false: keep stdout/stderr on separate channels
+       (status) => {
+-        if (status.status === "Success") {
+-          pendingExitCode = 0;
+-        } else {
+-          const causes = status.details?.causes ?? [];
+-          const exitCodeCause = causes.find(
+-            (c: { reason?: string; message?: string }) => c.reason === "ExitCode",
+-          );
+-          pendingExitCode = exitCodeCause?.message ? Number(exitCodeCause.message) : 1;
+-        }
++        const result = parseExecStatus(status);
++        pendingExitCode = result.exitCode;
++        if (result.diagnostic && !stderrData) stderrData = result.diagnostic;
+         tryFinish();
+       },
+     );
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-api.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-api.ts
+new file mode 100644
+index 00000000..40923af6
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-api.ts
+@@ -0,0 +1,4 @@
++export const SANDBOX_GROUP = "agents.x-k8s.io";
++export const SANDBOX_VERSION = "v1beta1";
++export const SANDBOX_API_VERSION = `${SANDBOX_GROUP}/${SANDBOX_VERSION}`;
++export const SANDBOX_PLURAL = "sandboxes";
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
+index 59682ccb..daf266ae 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-builder.ts
+@@ -16,6 +16,8 @@
+  * release path is explicit delete via sandboxCrOrchestrator.release().
+  */
+ 
++import { SANDBOX_API_VERSION } from "./sandbox-cr-api.js";
++
+ export interface BuildSandboxCrManifestInput {
+   namespace: string;
+   sandboxName: string;
+@@ -40,7 +42,7 @@ export function buildSandboxCrManifest(
+     "paperclip.io/role": "agent",
+   };
+   return {
+-    apiVersion: "agents.x-k8s.io/v1alpha1",
++    apiVersion: SANDBOX_API_VERSION,
+     kind: "Sandbox",
+     metadata: {
+       name: input.sandboxName,
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts
+index b38062e5..ac7b6c10 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts
+@@ -1,6 +1,6 @@
+ /**
+  * SandboxOrchestrator implementation backed by the kubernetes-sigs/agent-sandbox
+- * Sandbox CRD (agents.x-k8s.io/v1alpha1).
++ * Sandbox CRD (agents.x-k8s.io/v1beta1).
+  *
+  * The Sandbox CR creates a long-lived pod that paperclip-server can exec into
+  * for multi-command adapter-install workflows — the key architectural win over
+@@ -21,12 +21,10 @@
+  * should use execInPod() and capture its stdout/stderr directly.
+  */
+ 
+-import type { KubeClients } from "./kube-client.js";
++import { kubernetesErrorStatus, type KubeClients } from "./kube-client.js";
+ import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
+ 
+-const SANDBOX_GROUP = "agents.x-k8s.io";
+-const SANDBOX_VERSION = "v1alpha1";
+-const SANDBOX_PLURAL = "sandboxes";
++import { SANDBOX_GROUP, SANDBOX_VERSION, SANDBOX_PLURAL } from "./sandbox-cr-api.js";
+ 
+ export class SandboxCrTimeoutError extends Error {
+   constructor(namespace: string, name: string, timeoutMs: number) {
+@@ -41,57 +39,33 @@ function sleep(ms: number): Promise<void> {
+   return new Promise((resolve) => setTimeout(resolve, ms));
+ }
+ 
+-/**
+- * Map a Sandbox CR status.phase value to our SandboxStatus shape.
+- * Sandbox phases: Pending | Ready | Terminating | Failed
+- */
+-function mapSandboxPhase(
+-  cr: Record<string, unknown>,
+-): SandboxStatus {
+-  const status = (cr.status as Record<string, unknown>) ?? {};
+-  const phase = (status.phase as string) ?? "Pending";
++type SandboxCondition = { type?: string; status?: string; reason?: string; message?: string };
+ 
+-  switch (phase) {
+-    case "Ready":
+-      return {
+-        phase: "Running", // SandboxStatus.phase uses Job semantics; "Running" = active pod
+-        complete: false,
+-        active: 1,
+-        succeeded: 0,
+-        failed: 0,
+-      };
+-    case "Terminating":
+-      return {
+-        phase: "Running",
+-        complete: false,
+-        active: 0,
+-        succeeded: 0,
+-        failed: 0,
+-        reason: "Terminating",
+-      };
+-    case "Failed": {
+-      const conditions = (status.conditions as { type?: string; reason?: string; message?: string }[]) ?? [];
+-      const failedCond = conditions.find((c) => c.type === "Failed");
+-      return {
+-        phase: "Failed",
+-        complete: false,
+-        active: 0,
+-        succeeded: 0,
+-        failed: 1,
+-        reason: failedCond?.reason,
+-        message: failedCond?.message,
+-      };
+-    }
+-    default:
+-      // "Pending" or unknown
+-      return {
+-        phase: "Pending",
+-        complete: false,
+-        active: 0,
+-        succeeded: 0,
+-        failed: 0,
+-      };
++function mapSandboxPhase(cr: Record<string, unknown>): SandboxStatus {
++  const status = (cr.status as Record<string, unknown> | undefined) ?? {};
++  const conditions = Array.isArray(status.conditions) ? status.conditions as SandboxCondition[] : [];
++  const ready = conditions.find((condition) => condition?.type === "Ready");
++  const finished = conditions.find((condition) => condition?.type === "Finished" && condition.status === "True");
++  const failed = conditions.find((condition) => condition?.type === "Failed" && condition.status !== "False");
++  const failure = finished ?? failed ?? (ready?.status === "False" && ready.reason === "PodFailed" ? ready : undefined);
++
++  if (failure || status.phase === "Failed") {
++    return {
++      phase: "Failed", complete: false, active: 0, succeeded: 0, failed: 1,
++      reason: failure?.reason, message: failure?.message,
++    };
+   }
++  if ((cr.metadata && typeof cr.metadata === "object" && "deletionTimestamp" in cr.metadata) || status.phase === "Terminating") {
++    return { phase: "Running", complete: false, active: 0, succeeded: 0, failed: 0, reason: "Terminating" };
++  }
++  if (ready?.status === "True" || (!ready && status.phase === "Ready")) {
++    return { phase: "Running", complete: false, active: 1, succeeded: 0, failed: 0 };
++  }
++  return {
++    phase: "Pending", complete: false, active: 0, succeeded: 0, failed: 0,
++    ...(ready?.reason ? { reason: ready.reason } : {}),
++    ...(ready?.message ? { message: ready.message } : {}),
++  };
+ }
+ 
+ export async function createSandboxCr(
+@@ -147,6 +121,15 @@ export async function findPodForSandbox(
+   }) as Record<string, unknown>;
+ 
+   const status = (cr.status as Record<string, unknown>) ?? {};
++  const uid = (cr.metadata as { uid?: string } | undefined)?.uid;
++  if (uid && typeof status.selector === "string" && status.selector) {
++    const { items } = await clients.core.listNamespacedPod({ namespace, labelSelector: status.selector });
++    const owned = items.filter((pod) => pod.metadata?.ownerReferences?.some(
++      (owner) => owner.kind === "Sandbox" && owner.uid === uid,
++    ));
++    const pod = owned.find((item) => item.status?.phase === "Running") ?? owned[0];
++    return pod?.metadata?.name ?? null;
++  }
+   const podName = status.podName as string | undefined;
+   if (podName && podName.trim().length > 0) {
+     return podName;
+@@ -265,24 +248,14 @@ export async function waitForSandboxReady(
+       name,
+     }) as Record<string, unknown>;
+ 
+-    const status = (cr.status as Record<string, unknown>) ?? {};
+-    // agent-sandbox v1alpha1 uses status.conditions[type=Ready,status=True],
+-    // not status.phase. Fall back to phase for forward-compat.
+-    const conditions = Array.isArray(status.conditions) ? status.conditions as Array<Record<string, unknown>> : [];
+-    const readyCondition = conditions.find((c) => c.type === "Ready");
+-    const failedCondition = conditions.find((c) => c.type === "Failed" || (c.type === "Ready" && c.status === "False" && typeof c.reason === "string" && /failed/i.test(c.reason)));
+-    const phase = (status.phase as string) ?? "";
+-
+-    if (readyCondition?.status === "True" || phase === "Ready") {
+-      return mapSandboxPhase(cr);
+-    }
+-    if (failedCondition?.status === "True" || phase === "Failed") {
+-      const mapped = mapSandboxPhase(cr);
++    const status = mapSandboxPhase(cr);
++    if (status.active > 0) return status;
++    if (status.phase === "Failed") {
+       throw new Error(
+-        `Sandbox ${namespace}/${name} failed: ${mapped.reason ?? (failedCondition?.reason as string) ?? "unknown reason"} — ${mapped.message ?? (failedCondition?.message as string) ?? ""}`,
++        `Sandbox ${namespace}/${name} failed: ${status.reason ?? "unknown reason"} — ${status.message ?? ""}`,
+       );
+     }
+-    if (phase === "Terminating") {
++    if (status.reason === "Terminating") {
+       // A Sandbox being torn down will never transition to Ready. Polling
+       // until the deadline would burn the full timeoutMs (potentially
+       // 30+ minutes) before throwing a generic timeout. Fail fast instead
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/tenant-orchestrator.ts b/packages/plugins/sandbox-providers/kubernetes/src/tenant-orchestrator.ts
+index 8b8845e3..9243b66c 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/tenant-orchestrator.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/tenant-orchestrator.ts
+@@ -1,4 +1,4 @@
+-import type { KubeClients } from "./kube-client.js";
++import { kubernetesErrorStatus, type KubeClients } from "./kube-client.js";
+ import { buildNetworkPolicyManifests } from "./network-policy.js";
+ import { buildCiliumNetworkPolicyManifest } from "./cilium-network-policy.js";
+ 
+@@ -276,15 +276,11 @@ async function ensureCiliumNetworkPolicy(
+ }
+ 
+ function isNotFound(err: unknown): boolean {
+-  if (typeof err !== "object" || err === null) return false;
+-  const e = err as { code?: number; statusCode?: number };
+-  return e.code === 404 || e.statusCode === 404;
++  return kubernetesErrorStatus(err) === 404;
+ }
+ 
+ function isAlreadyExists(err: unknown): boolean {
+-  if (typeof err !== "object" || err === null) return false;
+-  const e = err as { code?: number; statusCode?: number };
+-  return e.code === 409 || e.statusCode === 409;
++  return kubernetesErrorStatus(err) === 409;
+ }
+ 
+ // Two concurrent lease acquisitions for a brand-new tenant can both observe
+diff --git a/packages/plugins/sandbox-providers/kubernetes/src/types.ts b/packages/plugins/sandbox-providers/kubernetes/src/types.ts
+index e39ccac7..de3664d0 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/src/types.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/src/types.ts
+@@ -56,8 +56,8 @@ export const kubernetesProviderConfigSchema = z
+     /**
+      * The sandbox backend to use.
+      *
+-     * - `"sandbox-cr"` (default, alpha) — uses the kubernetes-sigs/agent-sandbox
+-     *   Sandbox CRD (agents.x-k8s.io/v1alpha1). Creates a long-lived pod that
++     * - `"sandbox-cr"` (default, beta) — uses the kubernetes-sigs/agent-sandbox
++     *   Sandbox CRD (agents.x-k8s.io/v1beta1). Creates a long-lived pod that
+      *   paperclip-server can exec into for multi-command adapter-install workflows.
+      *   Requires the agent-sandbox controller to be installed in the cluster.
+      *
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/lease-lifecycle.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/lease-lifecycle.test.ts
+index af0875ff..c50ec8da 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/lease-lifecycle.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/lease-lifecycle.test.ts
+@@ -6,7 +6,7 @@ import {
+ } from "../../src/lease-lifecycle.js";
+ 
+ const SANDBOX_GROUP = "agents.x-k8s.io";
+-const SANDBOX_VERSION = "v1alpha1";
++const SANDBOX_VERSION = "v1beta1";
+ const SANDBOX_PLURAL = "sandboxes";
+ 
+ function notFound(): Error {
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-exec.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-exec.test.ts
+index 65a2cf0e..252892be 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-exec.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/pod-exec.test.ts
+@@ -8,6 +8,7 @@ import type { PassThrough } from "node:stream";
+ // accumulation cap without a real cluster.
+ type StatusCb = (status: {
+   status: string;
++  message?: string;
+   details?: { causes?: { reason?: string; message?: string }[] };
+ }) => void;
+ 
+@@ -44,6 +45,21 @@ const { execInPod, execInPodStreaming } = await import("../../src/pod-exec.js");
+ 
+ const KC = {} as never;
+ 
++it("returns the Kubernetes status message when exec omits a valid exit code", async () => {
++  scriptedExec = (stdout, stderr, statusCb) => {
++    stdout.end();
++    stderr.end();
++    statusCb({
++      status: "Failure",
++      message: "Container is not running",
++      details: { causes: [{ reason: "ExitCode", message: "unknown" }] },
++    });
++  };
++  await expect(execInPod(KC, "ns", "pod", "agent", ["true"]))
++    .resolves.toMatchObject({ exitCode: 1, stderr: "Container is not running" });
++});
++
++
+ describe("execInPod stdout cap", () => {
+   it("fails closed when pod stdout exceeds the cap", async () => {
+     scriptedExec = (stdout) => {
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-builder.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-builder.test.ts
+index 01e68d1f..3e1d142d 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-builder.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-builder.test.ts
+@@ -23,7 +23,7 @@ const baseInput = {
+ describe("buildSandboxCrManifest", () => {
+   it("returns a Sandbox CR with the correct apiVersion and kind", () => {
+     const cr = buildSandboxCrManifest(baseInput);
+-    expect(cr.apiVersion).toBe("agents.x-k8s.io/v1alpha1");
++    expect(cr.apiVersion).toBe("agents.x-k8s.io/v1beta1");
+     expect(cr.kind).toBe("Sandbox");
+   });
+ 
+diff --git a/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-orchestrator.test.ts b/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-orchestrator.test.ts
+index 0237d941..00ba8a4e 100644
+--- a/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-orchestrator.test.ts
++++ b/packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-orchestrator.test.ts
+@@ -8,8 +8,10 @@ import {
+   waitForSandboxReady,
+ } from "../../src/sandbox-cr-orchestrator.js";
+ 
++import { kubernetesErrorMessage, kubernetesErrorStatus } from "../../src/kube-client.js";
++
+ const SANDBOX_GROUP = "agents.x-k8s.io";
+-const SANDBOX_VERSION = "v1alpha1";
++const SANDBOX_VERSION = "v1beta1";
+ const SANDBOX_PLURAL = "sandboxes";
+ 
+ // Helpers to build mock CR objects with given phase
+@@ -23,12 +25,18 @@ function makeCr(phase: string, podName?: string): Record<string, unknown> {
+   };
+ }
+ 
++it("reads the error code and message from a Kubernetes Status JSON body", () => {
++  const error = { body: '{"kind":"Status","status":"Failure","message":"Sandbox not found","code":404}' };
++  expect(kubernetesErrorStatus(error)).toBe(404);
++  expect(kubernetesErrorMessage(error)).toBe("Sandbox not found");
++});
++
+ describe("createSandboxCr", () => {
+   it("calls custom.createNamespacedCustomObject with the correct params", async () => {
+     const create = vi.fn().mockResolvedValue({ metadata: { uid: "test-uid" } });
+     const clients = { custom: { createNamespacedCustomObject: create } };
+     const manifest = {
+-      apiVersion: "agents.x-k8s.io/v1alpha1",
++      apiVersion: "agents.x-k8s.io/v1beta1",
+       kind: "Sandbox",
+       metadata: { name: "pc-abc", namespace: "paperclip-acme" },
+     };
+@@ -213,6 +221,42 @@ describe("deleteSandboxCr", () => {
+ });
+ 
+ describe("waitForSandboxReady", () => {
++  it("returns a running lease for a v1beta1 Ready condition without phase", async () => {
++    const get = vi.fn().mockResolvedValue({
++      status: { conditions: [{ type: "Ready", status: "True", reason: "DependenciesReady" }] },
++    });
++    const clients = { custom: { getNamespacedCustomObject: get } };
++    await expect(waitForSandboxReady(clients as never, "ns", "pc-abc")).resolves.toMatchObject({
++      phase: "Running", active: 1,
++    });
++  });
++
++  it("reports the controller's terminal pod failure and message", async () => {
++    const get = vi.fn().mockResolvedValue({
++      status: { conditions: [
++        { type: "Ready", status: "False", reason: "PodFailed" },
++        { type: "Finished", status: "True", reason: "PodFailed", message: "Container exited" },
++      ] },
++    });
++    const clients = { custom: { getNamespacedCustomObject: get } };
++    await expect(waitForSandboxReady(clients as never, "ns", "pc-abc"))
++      .rejects.toThrow("PodFailed — Container exited");
++  });
++
++  it("uses the v1beta1 selector and ignores pods owned by a different Sandbox", async () => {
++    const get = vi.fn().mockResolvedValue({
++      metadata: { uid: "sandbox-uid" },
++      status: { selector: "agents.x-k8s.io/sandbox-name-hash=abc" },
++    });
++    const list = vi.fn().mockResolvedValue({ items: [
++      { metadata: { name: "other-pod", ownerReferences: [{ kind: "Sandbox", uid: "other-uid" }] } },
++      { metadata: { name: "sandbox-pod", ownerReferences: [{ kind: "Sandbox", uid: "sandbox-uid" }] } },
++    ] });
++    const clients = { custom: { getNamespacedCustomObject: get }, core: { listNamespacedPod: list } };
++    await expect(findPodForSandbox(clients as never, "ns", "pc-abc")).resolves.toBe("sandbox-pod");
++    expect(list).toHaveBeenCalledWith({ namespace: "ns", labelSelector: "agents.x-k8s.io/sandbox-name-hash=abc" });
++  });
++
+   it("resolves immediately when Sandbox is already Ready", async () => {
+     const get = vi.fn().mockResolvedValue(makeCr("Ready"));
+     const clients = { custom: { getNamespacedCustomObject: get } };
+diff --git a/packages/shared/src/deployment-base-path.ts b/packages/shared/src/deployment-base-path.ts
+new file mode 100644
+index 00000000..bbad2e1b
+--- /dev/null
++++ b/packages/shared/src/deployment-base-path.ts
+@@ -0,0 +1,23 @@
++export function normalizeDeploymentBasePath(value: string | undefined): string {
++  const path = (value ?? "").trim();
++  const prefix = path === "/" ? "" : path.replace(/\/$/, "");
++  if (path.startsWith("//") || (prefix && !/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(prefix))) {
++    throw new Error("PAPERCLIP_BASE_PATH must be an absolute path such as /paperclip");
++  }
++  return prefix;
++}
++
++export function withDeploymentBasePath(path: string, prefix: string): string {
++  if (!prefix || !path.startsWith("/") || /^\/[\\/]/.test(path)) return path;
++  const pathname = path.split(/[?#]/, 1)[0];
++  return pathname === prefix || pathname.startsWith(prefix + "/") ? path : prefix + path;
++}
++
++export function stripDeploymentBasePath(path: string, prefix: string): string {
++  if (!prefix) return path;
++  if (path.startsWith(prefix + "/") && !path.startsWith(prefix + "//")) {
++    return path.slice(prefix.length);
++  }
++  if (path === prefix || path.startsWith(prefix + "?")) return "/" + path.slice(prefix.length);
++  return path;
++}
+diff --git a/server/src/app.ts b/server/src/app.ts
+index 35baecdd..3280b04f 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -1,3 +1,4 @@
++import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
+ import { authorizationReadScope } from "./services/authorization-read-scope.js";
+ import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
+ import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
+@@ -535,6 +536,14 @@ export async function createApp(
+   },
+ ) {
+   const app = express();
++  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
++  if (deploymentPrefix) {
++    app.use((_req, res, next) => {
++      const location = res.location.bind(res);
++      res.location = (target: string) => location(withDeploymentBasePath(target, deploymentPrefix));
++      next();
++    });
++  }
+   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
+   if (serverMetrics) app.use("/api", serverMetricsArrival());
+   // First, so the reported server time includes admission and database waits.
+diff --git a/server/src/auth/better-auth.ts b/server/src/auth/better-auth.ts
+index 0dd51a7d..cc5413b0 100644
+--- a/server/src/auth/better-auth.ts
++++ b/server/src/auth/better-auth.ts
+@@ -2,6 +2,7 @@ import type { Request, RequestHandler } from "express";
+ import type { IncomingHttpHeaders } from "node:http";
+ import { betterAuth, type Auth } from "better-auth";
+ import { drizzleAdapter } from "better-auth/adapters/drizzle";
++import { normalizeDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
+ import { toNodeHandler } from "better-auth/node";
+ import type { Db } from "@paperclipai/db";
+ import {
+@@ -262,8 +263,10 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+     publicUrl,
+   });
+ 
++  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+   const authConfig = {
+-    baseURL: baseUrl,
++    baseURL: deploymentPrefix && baseUrl ? new URL(baseUrl).origin : baseUrl,
++    ...(deploymentPrefix ? { basePath: `${deploymentPrefix}/api/auth` } : {}),
+     secret,
+     trustedOrigins,
+     database: drizzleAdapter(db, {
+@@ -374,7 +377,9 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
+ 
+ export function createBetterAuthHandler(auth: BetterAuthHandlerTarget): RequestHandler {
+   const handler = toNodeHandler(auth);
++  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+   return (req, res, next) => {
++    if (deploymentPrefix) req.url = deploymentPrefix + req.url;
+     void Promise.resolve(handler(req, res)).catch(next);
+   };
+ }
+diff --git a/server/src/http/server.ts b/server/src/http/server.ts
+index cbf2948c..2ec2cd6a 100644
+--- a/server/src/http/server.ts
++++ b/server/src/http/server.ts
+@@ -3,12 +3,22 @@ import { setupPluginApiWebSocketServer } from "../realtime/plugin-api-ws.js";
+ import { setupRunnerPrpWebSocketServer } from "../realtime/runner-prp-ws.js";
+ import { registerLocalRuntimeApiServer } from "../runtime-api.js";
+ 
++import { normalizeDeploymentBasePath, stripDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
++
+ /** Create the HTTP listener used by both production and custom launchers. */
+ export function createPaperclipHttpServer(
+   listener: RequestListener,
+   options: { apiUrl: string; httpOptions?: ServerOptions },
+ ) {
+-  const server = createServer(options.httpOptions ?? {}, listener);
++  const prefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
++  const stripPrefix = (request: Parameters<RequestListener>[0]) => {
++    if (request.url) request.url = stripDeploymentBasePath(request.url, prefix);
++  };
++  const server = createServer(options.httpOptions ?? {}, (request, response) => {
++    stripPrefix(request);
++    listener(request, response);
++  });
++  if (prefix) server.prependListener("upgrade", stripPrefix);
+   registerLocalRuntimeApiServer(server);
+   // Native execution uses the listener even when a launcher has no browser
+   // realtime connection. Register it before any run can be admitted.
+diff --git a/server/src/routes/tool-access.ts b/server/src/routes/tool-access.ts
+index b0dba41b..5fa4f6ec 100644
+--- a/server/src/routes/tool-access.ts
++++ b/server/src/routes/tool-access.ts
+@@ -1,3 +1,4 @@
++import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
+ import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
+ import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
+ import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+@@ -529,7 +530,8 @@ export function toolAccessRoutes(
+         { code: "oauth_redirect_origin_unsupported" },
+       );
+     }
+-    return new URL("/api/tools/oauth/callback", baseUrl).toString();
++    const prefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
++    return new URL(withDeploymentBasePath("/api/tools/oauth/callback", prefix), baseUrl).toString();
+   }
+ 
+   function oauthBrowserOrigin(req: Request) {
+diff --git a/server/src/ui-branding.ts b/server/src/ui-branding.ts
+index 5a264822..feb8b185 100644
+--- a/server/src/ui-branding.ts
++++ b/server/src/ui-branding.ts
+@@ -1,3 +1,4 @@
++import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
+ const FAVICON_BLOCK_START = "<!-- PAPERCLIP_FAVICON_START -->";
+ const FAVICON_BLOCK_END = "<!-- PAPERCLIP_FAVICON_END -->";
+ const RUNTIME_BRANDING_BLOCK_START = "<!-- PAPERCLIP_RUNTIME_BRANDING_START -->";
+@@ -220,7 +221,10 @@ function replaceMarkedBlock(html: string, startMarker: string, endMarker: string
+ 
+ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.env): string {
+   const branding = getWorktreeUiBranding(env);
+-  const withFavicon = replaceMarkedBlock(html, FAVICON_BLOCK_START, FAVICON_BLOCK_END, renderFaviconLinks(branding));
++  const prefix = normalizeDeploymentBasePath(env.PAPERCLIP_BASE_PATH);
++  const faviconLinks = renderFaviconLinks(branding).replace(/href="(\/[^"]*)"/g,
++    (_match, href: string) => `href="${withDeploymentBasePath(href, prefix)}"`);
++  const withFavicon = replaceMarkedBlock(html, FAVICON_BLOCK_START, FAVICON_BLOCK_END, faviconLinks);
+   return replaceMarkedBlock(
+     withFavicon,
+     RUNTIME_BRANDING_BLOCK_START,
+diff --git a/ui/public/site.webmanifest b/ui/public/site.webmanifest
+index 907f6293..c944555c 100644
+--- a/ui/public/site.webmanifest
++++ b/ui/public/site.webmanifest
+@@ -1,27 +1,27 @@
+ {
+-  "id": "/",
++  "id": "./",
+   "name": "Paperclip",
+   "short_name": "Paperclip",
+   "description": "AI-powered project management and agent coordination platform",
+-  "start_url": "/",
+-  "scope": "/",
++  "start_url": "./",
++  "scope": "./",
+   "display": "standalone",
+   "orientation": "any",
+   "theme_color": "#18181b",
+   "background_color": "#18181b",
+   "icons": [
+     {
+-      "src": "/android-chrome-192x192.png",
++      "src": "./android-chrome-192x192.png",
+       "sizes": "192x192",
+       "type": "image/png"
+     },
+     {
+-      "src": "/android-chrome-512x512.png",
++      "src": "./android-chrome-512x512.png",
+       "sizes": "512x512",
+       "type": "image/png"
+     },
+     {
+-      "src": "/android-chrome-512x512.png",
++      "src": "./android-chrome-512x512.png",
+       "sizes": "512x512",
+       "type": "image/png",
+       "purpose": "maskable"
+diff --git a/ui/public/sw.js b/ui/public/sw.js
+index da8437c2..dc8b049c 100644
+--- a/ui/public/sw.js
++++ b/ui/public/sw.js
+@@ -105,15 +105,17 @@ self.addEventListener("fetch", (event) => {
+   if (BUILD_ID.startsWith("__")) return;
+   const { request } = event;
+   const url = new URL(request.url);
++  const scopePath = new URL(self.registration?.scope ?? self.location.origin).pathname;
++  const pathname = url.pathname.startsWith(scopePath) ? url.pathname.slice(scopePath.length - 1) : url.pathname;
+   // Only immutable Vite build assets have a public offline-cache contract.
+   // Never infer that application/extension responses are public from absent
+   // headers, or from an in-memory classification lost when this worker restarts.
+   const publicAsset = url.origin === self.location.origin && !url.search &&
+-    /^\/assets\/[^/]+-[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9.]+$/.test(url.pathname);
++    /^\/assets\/[^/]+-[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9.]+$/.test(pathname);
+ 
+   // Explicitly private requests must bypass BOTH cache writes and offline
+   // fallback, including extension endpoints outside the host /api namespace.
+-  if (request.method !== "GET" || url.pathname.startsWith("/api")) {
++  if (request.method !== "GET" || pathname.startsWith("/api")) {
+     return;
+   }
+   if (request.cache === "no-store") {
+@@ -127,7 +129,7 @@ self.addEventListener("fetch", (event) => {
+   // to the module loader on reload and leave the app root empty. They are not
+   // build assets and have no offline contract, so leave them to the browser.
+   if (url.origin === self.location.origin &&
+-      /^\/(?:@fs|@vite|@id|src|node_modules)\//.test(url.pathname)) {
++      /^\/(?:@fs|@vite|@id|src|node_modules)\//.test(pathname)) {
+     return;
+   }
+ 
+diff --git a/ui/src/adapters/dynamic-loader.ts b/ui/src/adapters/dynamic-loader.ts
+index daaedf47..0db474e5 100644
+--- a/ui/src/adapters/dynamic-loader.ts
++++ b/ui/src/adapters/dynamic-loader.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ /**
+  * Dynamic UI parser loading for external adapters — sandboxed execution.
+  *
+@@ -229,7 +230,7 @@ export async function loadDynamicParser(adapterType: string): Promise<DynamicPar
+ 
+   const loadPromise = (async (): Promise<DynamicParserModule | null> => {
+     try {
+-      const response = await fetch(`/api/adapters/${encodeURIComponent(adapterType)}/ui-parser.js`);
++      const response = await fetch(appPath(`/api/adapters/${encodeURIComponent(adapterType)}/ui-parser.js`));
+       if (!response.ok) {
+         failedLoads.add(adapterType);
+         return null;
+diff --git a/ui/src/adapters/schema-config-fields.tsx b/ui/src/adapters/schema-config-fields.tsx
+index b76a053a..a861d626 100644
+--- a/ui/src/adapters/schema-config-fields.tsx
++++ b/ui/src/adapters/schema-config-fields.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { schemaFieldSection } from "./config-sections";
+ import { useState, useEffect, useRef, useCallback } from "react";
+ 
+@@ -218,7 +219,7 @@ async function fetchConfigSchema(adapterType: string): Promise<AdapterConfigSche
+ 
+   const promise = (async () => {
+     try {
+-      const res = await fetch(`/api/adapters/${encodeURIComponent(adapterType)}/config-schema`);
++      const res = await fetch(appPath(`/api/adapters/${encodeURIComponent(adapterType)}/config-schema`));
+       if (!res.ok) {
+         failedSchemaTypes.add(adapterType);
+         return null;
+diff --git a/ui/src/api/announcements.ts b/ui/src/api/announcements.ts
+index bd600034..70434765 100644
+--- a/ui/src/api/announcements.ts
++++ b/ui/src/api/announcements.ts
+@@ -1,8 +1,9 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { announcementSchema, type Announcement } from "@paperclipai/shared";
+ import { ApiError } from "./client";
+ 
+ async function request(path: string, init: RequestInit) {
+-  const response = await fetch(`/api/announcements/${path}`, {
++  const response = await fetch(appPath(`/api/announcements/${path}`), {
+     credentials: "same-origin", cache: "no-store", ...init,
+   });
+   if (!response.ok) throw new ApiError("Announcement request failed", response.status, null);
+diff --git a/ui/src/api/auth.ts b/ui/src/api/auth.ts
+index 1f1f3ec1..53453f09 100644
+--- a/ui/src/api/auth.ts
++++ b/ui/src/api/auth.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import {
+   authSessionSchema,
+   currentUserProfileSchema,
+@@ -84,7 +85,7 @@ function extractAuthError(payload: AuthErrorBody, status: number) {
+ // HTTP response, so they are indistinguishable from a bad password in the UI
+ // unless we log the resolved request URL + origin here. See PAP-13466.
+ function resolveAuthUrl(path: string) {
+-  const relative = `/api/auth${path}`;
++  const relative = appPath(`/api/auth${path}`);
+   try {
+     return new URL(relative, window.location.origin).href;
+   } catch {
+@@ -126,7 +127,7 @@ function logAuthHttpError(method: string, path: string, status: number, statusTe
+ async function authPost(path: string, body: Record<string, unknown>): Promise<unknown> {
+   let res: Response;
+   try {
+-    res = await fetch(`/api/auth${path}`, {
++    res = await fetch(appPath(`/api/auth${path}`), {
+       method: "POST",
+       credentials: "include",
+       headers: { "Content-Type": "application/json" },
+@@ -147,7 +148,7 @@ async function authPost(path: string, body: Record<string, unknown>): Promise<un
+ }
+ 
+ async function authPatch<T>(path: string, body: Record<string, unknown>, parse: (value: unknown) => T): Promise<T> {
+-  const res = await fetch(`/api/auth${path}`, {
++  const res = await fetch(appPath(`/api/auth${path}`), {
+     method: "PATCH",
+     credentials: "include",
+     headers: { "Content-Type": "application/json", Accept: "application/json" },
+@@ -191,7 +192,7 @@ export const authApi = {
+   },
+ 
+   getProfile: async (): Promise<CurrentUserProfile> => {
+-    const res = await fetch("/api/auth/profile", {
++    const res = await fetch(appPath("/api/auth/profile"), {
+       credentials: "include",
+       headers: { Accept: "application/json" },
+     });
+diff --git a/ui/src/api/cases.ts b/ui/src/api/cases.ts
+index ac6d27b7..2a2304da 100644
+--- a/ui/src/api/cases.ts
++++ b/ui/src/api/cases.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import type { CaseHandoff, DocumentRevision, HandoffCaseInput, HandoffCaseResult, IssueBlockerAttention, IssueDocument, IssueLabel } from "@paperclipai/shared";
+ import { api } from "./client";
+ 
+@@ -130,7 +131,7 @@ export interface CaseParentRef {
+ 
+ /** Content URL for an attachment's asset (served by the assets route). */
+ export function caseAttachmentUrl(attachment: CaseAttachmentRef): string {
+-  return `/api/assets/${attachment.asset.id}/content`;
++  return appPath(`/api/assets/${attachment.asset.id}/content`);
+ }
+ 
+ export function isImageAttachment(attachment: CaseAttachmentRef): boolean {
+diff --git a/ui/src/api/client.ts b/ui/src/api/client.ts
+index 30cd8958..4d3f29cd 100644
+--- a/ui/src/api/client.ts
++++ b/ui/src/api/client.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { intentionalAbortReason } from "@/lib/intentional-abort";
+ import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
+ import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
+@@ -96,7 +97,7 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
+     if (outage.kind === "network") throw new TypeError("Failed to fetch");
+     return simulatedOutageResponse(outage);
+   }
+-  return fetch(input, init);
++  return fetch(appPath(input), init);
+ }
+ 
+ export interface RequestOptions {
+diff --git a/ui/src/api/file-resources.ts b/ui/src/api/file-resources.ts
+index adf4da83..6775580d 100644
+--- a/ui/src/api/file-resources.ts
++++ b/ui/src/api/file-resources.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import type {
+   ResolvedWorkspaceResource,
+   WorkspaceFileAvailabilityResponse,
+@@ -46,7 +47,7 @@ function buildQuery(query: FileResourceQuery | FileResourceListQuery): string {
+ export function buildFileResourceDownloadUrl(issueId: string, query: FileResourceQuery): string {
+   const params = new URLSearchParams(buildQuery(query));
+   params.set("download", "1");
+-  return `/api/issues/${encodeURIComponent(issueId)}/file-resources/content?${params.toString()}`;
++  return appPath(`/api/issues/${encodeURIComponent(issueId)}/file-resources/content?${params.toString()}`);
+ }
+ 
+ export const fileResourcesApi = {
+diff --git a/ui/src/api/health.ts b/ui/src/api/health.ts
+index 5d1f63e4..7d2c64c7 100644
+--- a/ui/src/api/health.ts
++++ b/ui/src/api/health.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import type { ServerInfoSnapshot } from "@paperclipai/shared";
+ import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
+ import { apiErrorFromResponse, apiFetch } from "./client";
+@@ -74,7 +75,7 @@ export const healthApi = {
+     return payload;
+   },
+   requestDevServerRestart: async (): Promise<void> => {
+-    const res = await fetch("/api/health/dev-server/restart", {
++    const res = await fetch(appPath("/api/health/dev-server/restart"), {
+       method: "POST",
+       credentials: "include",
+       headers: { Accept: "application/json" },
+diff --git a/ui/src/components/AnnouncementCard.tsx b/ui/src/components/AnnouncementCard.tsx
+index e50cab1e..bec3a8de 100644
+--- a/ui/src/components/AnnouncementCard.tsx
++++ b/ui/src/components/AnnouncementCard.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useId, useState, type MouseEvent } from "react";
+ import { ArrowUpRight, X } from "lucide-react";
+ import type { Announcement, AnnouncementAction } from "@paperclipai/shared";
+@@ -30,7 +31,7 @@ function Action({ action, primary, onClick }: { action: AnnouncementAction; prim
+ export function AnnouncementCard({ announcement, onDismiss, imageSrc, animationSrc, className }: AnnouncementCardProps) {
+   const titleId = useId();
+   const [failedImage, setFailedImage] = useState<string | null>(null);
+-  const src = imageSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/image`;
++  const src = appPath(imageSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/image`);
+   const showImage = Boolean(announcement.image && failedImage !== src);
+   const animationDocument = useAnnouncementAnimation(announcement, animationSrc);
+   const showAnimation = Boolean(animationDocument);
+diff --git a/ui/src/components/CommentThread.tsx b/ui/src/components/CommentThread.tsx
+index 6df0298a..768aa705 100644
+--- a/ui/src/components/CommentThread.tsx
++++ b/ui/src/components/CommentThread.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { AgentIdentity } from "./AgentIdentity";
+ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+ import { AgentAvatar } from "@/components/AgentAvatar";
+@@ -910,7 +911,7 @@ export function CommentThread({
+       setHighlightCommentId(null);
+       hasScrolledRef.current = false;
+       if (typeof window !== "undefined") {
+-        window.history.replaceState(null, "", `${location.pathname}${location.search}`);
++        window.history.replaceState(null, "", appPath(`${location.pathname}${location.search}`));
+       }
+       return;
+     }
+diff --git a/ui/src/components/EmailMessageCard.tsx b/ui/src/components/EmailMessageCard.tsx
+index 7f615762..ff053056 100644
+--- a/ui/src/components/EmailMessageCard.tsx
++++ b/ui/src/components/EmailMessageCard.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { createContext, useContext, type ReactNode } from "react";
+ import { useQuery } from "@tanstack/react-query";
+ import { Mail, Paperclip } from "lucide-react";
+@@ -101,7 +102,7 @@ export function EmailMessageCard({
+             return (
+               <a
+                 key={id}
+-                href={`/api/attachments/${id}/content`}
++                href={appPath(`/api/attachments/${id}/content`)}
+                 target="_blank"
+                 rel="noreferrer"
+                 className="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-xs"
+diff --git a/ui/src/components/IssueChatThread.tsx b/ui/src/components/IssueChatThread.tsx
+index 1bb17134..66eae9e0 100644
+--- a/ui/src/components/IssueChatThread.tsx
++++ b/ui/src/components/IssueChatThread.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { createUuid } from "@/lib/uuid";
+ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+ import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
+@@ -6395,7 +6396,7 @@ export function IssueChatThread({
+           window.history.replaceState(
+             null,
+             "",
+-            `${location.pathname}${location.search}`,
++            appPath(`${location.pathname}${location.search}`),
+           );
+         }
+         return;
+diff --git a/ui/src/components/IssueThreadInteractionCard.tsx b/ui/src/components/IssueThreadInteractionCard.tsx
+index 05d63a51..0aa02781 100644
+--- a/ui/src/components/IssueThreadInteractionCard.tsx
++++ b/ui/src/components/IssueThreadInteractionCard.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+ import type { Agent } from "@paperclipai/shared";
+ import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
+@@ -1785,7 +1786,7 @@ function RequestConfirmationTargetChip({
+   if (!href) return <span className={className}>{content}</span>;
+   if (target.type === "issue_attachment" || /^https?:\/\//i.test(href)) {
+     return (
+-      <a href={href} target="_blank" rel="noreferrer" className={className}>
++      <a href={appPath(href)} target="_blank" rel="noreferrer" className={className}>
+         {content}
+       </a>
+     );
+diff --git a/ui/src/components/new-agent/ExternalAgentInviteDialog.tsx b/ui/src/components/new-agent/ExternalAgentInviteDialog.tsx
+index 17d33e0c..e21fb47c 100644
+--- a/ui/src/components/new-agent/ExternalAgentInviteDialog.tsx
++++ b/ui/src/components/new-agent/ExternalAgentInviteDialog.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useEffect, useRef, useState } from "react";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import type { MuseInvitation } from "@paperclipai/shared";
+@@ -63,7 +64,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
+       void cache.invalidateQueries({ queryKey: queryKeys.access.invites(companyId, "all", 5) });
+       const path = invite.onboardingTextUrl ?? invite.onboardingTextPath ?? `/api/invites/${invite.token}/onboarding.txt`;
+       const manifest = await accessApi.getInviteOnboarding(invite.token).catch(() => null);
+-      setGenericPrompt(buildAgentOnboardingPrompt({ onboardingTextUrl: new URL(path, window.location.origin).href,
++      setGenericPrompt(buildAgentOnboardingPrompt({ onboardingTextUrl: new URL(appPath(path), window.location.origin).href,
+         connectionCandidates: manifest?.onboarding.connectivity?.connectionCandidates ?? null,
+         testResolutionUrl: manifest?.onboarding.connectivity?.testResolutionEndpoint?.url ?? null }));
+     },
+diff --git a/ui/src/components/task-chat/TaskChatCompactInteractionCard.tsx b/ui/src/components/task-chat/TaskChatCompactInteractionCard.tsx
+index bd8f2729..bcaa3edf 100644
+--- a/ui/src/components/task-chat/TaskChatCompactInteractionCard.tsx
++++ b/ui/src/components/task-chat/TaskChatCompactInteractionCard.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { itemVerdictHref } from "@/lib/item-verdict-links";
+ import { Link } from "@/lib/router";
+ import {
+@@ -1887,7 +1888,7 @@ function ItemVerdictsCard({
+           <Link to={itemHref} disableIssueQuicklook className="text-xs font-medium text-primary hover:underline">Open</Link>
+         ) : itemHref ? (
+           <a
+-            href={itemHref}
++            href={appPath(itemHref)}
+             target="_blank"
+             rel="noreferrer"
+             className="text-xs font-medium text-primary hover:underline"
+diff --git a/ui/src/components/task-side-panel/TaskAttachmentPanel.tsx b/ui/src/components/task-side-panel/TaskAttachmentPanel.tsx
+index 7f22c698..b8c1a05f 100644
+--- a/ui/src/components/task-side-panel/TaskAttachmentPanel.tsx
++++ b/ui/src/components/task-side-panel/TaskAttachmentPanel.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useEffect, useState } from "react";
+ import { useQuery } from "@tanstack/react-query";
+ import { Download } from "lucide-react";
+@@ -65,7 +66,7 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
+   const content = useQuery({
+     queryKey: ["task-text-attachment", issueId, attachmentId],
+     queryFn: async ({ signal }) => readTextPreview(await fetch(
+-      `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
++      appPath(`/api/attachments/${encodeURIComponent(attachmentId)}/content`),
+       { signal, credentials: "same-origin" },
+     )),
+     enabled: Boolean(eligible),
+diff --git a/ui/src/hooks/useAnnouncementAnimation.ts b/ui/src/hooks/useAnnouncementAnimation.ts
+index 9a2037c2..aa64d8da 100644
+--- a/ui/src/hooks/useAnnouncementAnimation.ts
++++ b/ui/src/hooks/useAnnouncementAnimation.ts
+@@ -1,10 +1,11 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useEffect, useState } from "react";
+ import { ANNOUNCEMENT_ANIMATION_CSP, type Announcement } from "@paperclipai/shared";
+ import { usePrefersReducedMotion } from "./usePrefersReducedMotion";
+ 
+ export function useAnnouncementAnimation(announcement: Announcement, previewSrc?: string) {
+   const reducedMotion = usePrefersReducedMotion();
+-  const src = previewSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/animation`;
++  const src = appPath(previewSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/animation`);
+   const key = `${src}:${announcement.animation?.path ?? ""}`;
+   const [loaded, setLoaded] = useState<{ key: string; document: string } | null>(null);
+   const enabled = Boolean(announcement.animation) && !reducedMotion;
+diff --git a/ui/src/lib/analytics/onboarding-analytics.ts b/ui/src/lib/analytics/onboarding-analytics.ts
+index f408e457..f4dfddcb 100644
+--- a/ui/src/lib/analytics/onboarding-analytics.ts
++++ b/ui/src/lib/analytics/onboarding-analytics.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useCallback, useEffect, useRef } from "react";
+ import {
+   ONBOARDING_TELEMETRY_EVENTS,
+@@ -63,7 +64,7 @@ function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): voi
+ function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput): void {
+   if (typeof fetch !== "function") return;
+   try {
+-    void fetch("/api/onboarding/telemetry", {
++    void fetch(appPath("/api/onboarding/telemetry"), {
+       method: "POST",
+       credentials: "include",
+       keepalive: true,
+diff --git a/ui/src/lib/attention.ts b/ui/src/lib/attention.ts
+index f6a05bd7..500972d2 100644
+--- a/ui/src/lib/attention.ts
++++ b/ui/src/lib/attention.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import type {
+   AttentionDetailImage,
+   AttentionFeed,
+@@ -267,7 +268,7 @@ export function attentionDetailImages(item: AttentionItem): AttentionDetailImage
+  */
+ export function attentionImageUrl(assetId: string): string {
+   if (assetId.startsWith("data:") || assetId.startsWith("http")) return assetId;
+-  return `/api/assets/${assetId}/content`;
++  return appPath(`/api/assets/${assetId}/content`);
+ }
+ 
+ /**
+diff --git a/ui/src/lib/browserNavigation.ts b/ui/src/lib/browserNavigation.ts
+index 08285182..1bf13954 100644
+--- a/ui/src/lib/browserNavigation.ts
++++ b/ui/src/lib/browserNavigation.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ export function navigateTopLevel(target: string) {
+-  window.location.assign(target);
++  window.location.assign(appPath(target));
+ }
+diff --git a/ui/src/lib/deployment-base-path.ts b/ui/src/lib/deployment-base-path.ts
+new file mode 100644
+index 00000000..50f7bf53
+--- /dev/null
++++ b/ui/src/lib/deployment-base-path.ts
+@@ -0,0 +1,11 @@
++import { withDeploymentBasePath, stripDeploymentBasePath } from "../../../packages/shared/src/deployment-base-path";
++
++export const deploymentBasePath = import.meta.env.BASE_URL.replace(/\/$/, "");
++
++export function appPath(path: string): string {
++  return withDeploymentBasePath(path, deploymentBasePath);
++}
++
++export function appPathname(pathname: string): string {
++  return stripDeploymentBasePath(pathname, deploymentBasePath);
++}
+diff --git a/ui/src/lib/issue-attachments.ts b/ui/src/lib/issue-attachments.ts
+index 79e269df..d96210da 100644
+--- a/ui/src/lib/issue-attachments.ts
++++ b/ui/src/lib/issue-attachments.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import type { IssueAttachment } from "@paperclipai/shared";
+ import { isMarkdownAttachmentContent } from "@paperclipai/shared";
+ import { isImageLikeOutput, isVideoLikeOutput } from "./issue-output";
+@@ -19,11 +20,11 @@ export function attachmentFilename(attachment: Pick<IssueAttachment, "id" | "ori
+ }
+ 
+ export function attachmentOpenPath(attachment: AttachmentPathLike) {
+-  return attachment.openPath ?? attachment.contentPath;
++  return appPath(attachment.openPath ?? attachment.contentPath);
+ }
+ 
+ export function attachmentDownloadPath(attachment: AttachmentPathLike) {
+-  return attachment.downloadPath ?? `${attachment.contentPath}?download=1`;
++  return appPath(attachment.downloadPath ?? `${attachment.contentPath}?download=1`);
+ }
+ 
+ export function isImageAttachment(attachment: Pick<IssueAttachment, "contentType"> & Partial<Pick<IssueAttachment, "originalFilename">>) {
+diff --git a/ui/src/lib/service-worker-updates.ts b/ui/src/lib/service-worker-updates.ts
+index aed59f51..388537ef 100644
+--- a/ui/src/lib/service-worker-updates.ts
++++ b/ui/src/lib/service-worker-updates.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ /**
+  * Registers `/sw.js` and keeps the installed worker fresh on a long-lived tab.
+  *
+@@ -93,7 +94,7 @@ export function startServiceWorkerUpdates(
+   const intervalId = setInterval(checkForUpdates, updateIntervalMs);
+ 
+   void container
+-    .register("/sw.js")
++    .register(appPath("/sw.js"))
+     .then((reg) => {
+       registration = reg;
+     })
+diff --git a/ui/src/lib/vite-api-proxy.ts b/ui/src/lib/vite-api-proxy.ts
+index 79485306..76391c75 100644
+--- a/ui/src/lib/vite-api-proxy.ts
++++ b/ui/src/lib/vite-api-proxy.ts
+@@ -5,9 +5,9 @@ import type { ProxyOptions } from "vite";
+ // x-forwarded-host so the paperclip server's board mutation guard treats
+ // the browser's Origin as trusted when the SPA is served from a different
+ // port than the API (e.g. `pnpm dev:mobile` on :3101 → API on :3100).
+-export function createApiProxy(target = "http://localhost:3100"): Record<string, ProxyOptions> {
++export function createApiProxy(target = "http://localhost:3100", basePath = ""): Record<string, ProxyOptions> {
+   return {
+-    "/api": {
++    [`${basePath}/api`]: {
+       target,
+       ws: true,
+       configure: (proxy) => {
+diff --git a/ui/src/lib/vite-issue-detail-preload.ts b/ui/src/lib/vite-issue-detail-preload.ts
+index e8f0b64d..2e5cfda9 100644
+--- a/ui/src/lib/vite-issue-detail-preload.ts
++++ b/ui/src/lib/vite-issue-detail-preload.ts
+@@ -2,9 +2,11 @@ import type { Plugin } from "vite";
+ import { EARLY_CHAT_BOOTSTRAP_GLOBAL, TASK_COLLECTION_PAINTED_EVENT } from "./issue-detail-preload-events";
+ 
+ export function preloadIssueDetail(): Plugin {
++  let base = "/";
+   return {
+     name: "paperclip-preload-issue-detail",
+     apply: "build",
++    configResolved(config) { base = config.base; },
+     transformIndexHtml(_html, { bundle }) {
+       const issueDetail = Object.values(bundle ?? {}).find((chunk) =>
+         chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/IssueDetail.tsx")),
+@@ -22,8 +24,10 @@ export function preloadIssueDetail(): Plugin {
+         tag: "script",
+         injectTo: "head-prepend",
+         children: `(() => {
++          const basePath = ${JSON.stringify(base.slice(0, -1))};
++          const routePath = pathname => basePath && pathname.startsWith(basePath + "/") ? pathname.slice(basePath.length) : pathname;
+           const isDetail = pathname => {
+-            const parts = pathname.split("/").filter(Boolean);
++            const parts = routePath(pathname).split("/").filter(Boolean);
+             const route = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : null;
+             return route === "chats" || (route === "issues" && !["all", "active", "backlog", "done", "recent"].includes(parts[parts.length - 1]));
+           };
+@@ -39,25 +43,25 @@ export function preloadIssueDetail(): Plugin {
+             if (requested) return;
+             requested = true;
+             if (speculative) {
+-              void fetch(${JSON.stringify(`/${issueDetail.fileName}`)}, { credentials: "same-origin", cache: "force-cache", priority: "low" }).then(async response => {
++              void fetch(${JSON.stringify(`${base}${issueDetail.fileName}`)}, { credentials: "same-origin", cache: "force-cache", priority: "low" }).then(async response => {
+                 await response.arrayBuffer();
+-                if (response.ok && response.headers.get("cache-control")?.split(",").some(value => value.trim().toLowerCase() === "immutable")) append(${JSON.stringify(`/${issueDetail.fileName}`)});
++                if (response.ok && response.headers.get("cache-control")?.split(",").some(value => value.trim().toLowerCase() === "immutable")) append(${JSON.stringify(`${base}${issueDetail.fileName}`)});
+               }).catch(() => {});
+               return;
+             }
+-            for (const href of ${JSON.stringify([...dependencies].map(fileName => `/${fileName}`))}) append(href);
++            for (const href of ${JSON.stringify([...dependencies].map(fileName => `${base}${fileName}`))}) append(href);
+           };
+           if (isDetail(location.pathname)) {
+             preload();
+             // A hard load of a task starts the chat's first-frame data now, in
+             // parallel with the app's JavaScript; the page adopts this answer.
+-            const parts = location.pathname.split("/").filter(Boolean);
++            const parts = routePath(location.pathname).split("/").filter(Boolean);
+             const ref = parts[parts.length - 1];
+             if (parts[parts.length - 2] === "issues" && ref) {
+               window[${JSON.stringify(EARLY_CHAT_BOOTSTRAP_GLOBAL)}] = {
+                 ref: decodeURIComponent(ref),
+                 startedAt: Date.now(),
+-                promise: fetch("/api/issues/" + ref + "/chat-bootstrap", { credentials: "include", headers: { Accept: "application/json" } })
++                promise: fetch(basePath + "/api/issues/" + ref + "/chat-bootstrap", { credentials: "include", headers: { Accept: "application/json" } })
+                   .then(response => response.ok ? response.json() : null)
+                   .catch(() => null),
+               };
+diff --git a/ui/src/lib/websocket-url.ts b/ui/src/lib/websocket-url.ts
+index a82ffe6d..32b5d3a2 100644
+--- a/ui/src/lib/websocket-url.ts
++++ b/ui/src/lib/websocket-url.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ type BrowserLocationLike = Pick<Location, "host" | "hostname" | "port" | "protocol">;
+ 
+ function isWildcardHost(hostname: string): boolean {
+@@ -16,5 +17,5 @@ export function buildSameOriginWebSocketUrl(
+ ): string {
+   const protocol = location.protocol === "https:" ? "wss" : "ws";
+   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+-  return `${protocol}://${browserReachableHost(location)}${normalizedPath}`;
++  return `${protocol}://${browserReachableHost(location)}${appPath(normalizedPath)}`;
+ }
+diff --git a/ui/src/main.tsx b/ui/src/main.tsx
+index af38a272..9cb94c28 100644
+--- a/ui/src/main.tsx
++++ b/ui/src/main.tsx
+@@ -3,6 +3,7 @@ import { useAccountIdentity } from "./api/companies-query";
+ import * as React from "react";
+ import { StrictMode, useEffect } from "react";
+ import * as ReactDOM from "react-dom";
++import { deploymentBasePath } from "@/lib/deployment-base-path";
+ import { BrowserRouter } from "@/lib/router";
+ import { QueryClientProvider } from "@tanstack/react-query";
+ import { App } from "./App";
+@@ -136,7 +137,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
+         <SentryGate />
+         <ProductAnalyticsGate />
+         <ThemeProvider>
+-          <BrowserRouter>
++          <BrowserRouter basename={deploymentBasePath || "/"}>
+             <CompanyProvider>
+               <ReplayWorkContentVisibility />
+               <EditorAutocompleteProvider>
+diff --git a/ui/src/pages/Auth.tsx b/ui/src/pages/Auth.tsx
+index a00042dd..b6af3a6b 100644
+--- a/ui/src/pages/Auth.tsx
++++ b/ui/src/pages/Auth.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useEffect, useMemo, useState } from "react";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useNavigate, useSearchParams } from "@/lib/router";
+@@ -142,7 +143,7 @@ export function AuthPage() {
+           <form
+             className="mt-6 space-y-4"
+             method="post"
+-            action={mode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email"}
++            action={appPath(mode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email")}
+             onSubmit={(event) => {
+               event.preventDefault();
+               if (mutation.isPending) return;
+diff --git a/ui/src/pages/BoardChat.tsx b/ui/src/pages/BoardChat.tsx
+index 9ddd34a0..16429226 100644
+--- a/ui/src/pages/BoardChat.tsx
++++ b/ui/src/pages/BoardChat.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { AgentAvatar } from "@/components/AgentAvatar";
+ import {
+   useEffect,
+@@ -547,7 +548,7 @@ export function BoardChat() {
+       try {
+         const controller = new AbortController();
+         const fetchTimeout = setTimeout(() => controller.abort(), 130000);
+-        const res = await fetch("/api/board/chat/stream", {
++        const res = await fetch(appPath("/api/board/chat/stream"), {
+           method: "POST",
+           headers: { "Content-Type": "application/json" },
+           body: JSON.stringify({
+diff --git a/ui/src/pages/CompanyExport.tsx b/ui/src/pages/CompanyExport.tsx
+index 9f593d29..5d0e8ccf 100644
+--- a/ui/src/pages/CompanyExport.tsx
++++ b/ui/src/pages/CompanyExport.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import { useMutation, useQuery } from "@tanstack/react-query";
+ import type {
+@@ -1234,7 +1235,7 @@ export function CompanyExport() {
+             selectedFile={selectedFile}
+             content={previewContent}
+             allFiles={effectiveFiles}
+-            orgChartPreviewUrl={`/api/companies/${encodeURIComponent(selectedCompanyId)}/org.svg`}
++            orgChartPreviewUrl={appPath(`/api/companies/${encodeURIComponent(selectedCompanyId)}/org.svg`)}
+             onSkillClick={handleSkillClick}
+           />
+           {exportPreviewMutation.isPending ? (
+diff --git a/ui/src/pages/CompanyImport.tsx b/ui/src/pages/CompanyImport.tsx
+index 33ed5812..e915a02e 100644
+--- a/ui/src/pages/CompanyImport.tsx
++++ b/ui/src/pages/CompanyImport.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import type {
+@@ -1874,7 +1875,7 @@ export function CompanyImport() {
+               data-testid="import-expired-open-company"
+               // Force a fresh dashboard load so newly imported agents are
+               // immediately visible (same reason as the full-outcome CTA).
+-              onClick={() => window.location.assign(importOutcome.dashboardPath!)}
++              onClick={() => window.location.assign(appPath(importOutcome.dashboardPath!))}
+             >
+               Open organization dashboard
+             </Button>
+@@ -1992,7 +1993,7 @@ export function CompanyImport() {
+           <Button
+             size="sm"
+             variant="outline"
+-            onClick={() => window.location.assign(dashboardPath)}
++            onClick={() => window.location.assign(appPath(dashboardPath))}
+           >
+             Go to dashboard
+           </Button>
+diff --git a/ui/src/pages/InviteLanding.tsx b/ui/src/pages/InviteLanding.tsx
+index e2f4e62b..1d5e87e7 100644
+--- a/ui/src/pages/InviteLanding.tsx
++++ b/ui/src/pages/InviteLanding.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { useEffect, useMemo, useState } from "react";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { AGENT_ADAPTER_TYPES } from "@paperclipai/shared";
+@@ -722,7 +723,7 @@ export function InviteLandingPage() {
+                 <form
+                   className="space-y-4"
+                   method="post"
+-                  action={authMode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email"}
++                  action={appPath(authMode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email")}
+                   onSubmit={(event) => {
+                     event.preventDefault();
+                     if (authMutation.isPending) return;
+diff --git a/ui/src/pages/IssueDetail.tsx b/ui/src/pages/IssueDetail.tsx
+index 2b6fe17d..8400e1e3 100644
+--- a/ui/src/pages/IssueDetail.tsx
++++ b/ui/src/pages/IssueDetail.tsx
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import { createUuid } from "@/lib/uuid";
+ import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
+ import { companyProjectsQuery } from "@/lib/company-projects-query";
+@@ -4531,7 +4532,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
+       window.history.replaceState(
+         null,
+         "",
+-        `${location.pathname}${location.search}`,
++        appPath(`${location.pathname}${location.search}`),
+       );
+     },
+     [location.pathname, location.search],
+diff --git a/ui/src/pages/apps/generic-mcp-connect.ts b/ui/src/pages/apps/generic-mcp-connect.ts
+index d9da0ef4..503ec2ea 100644
+--- a/ui/src/pages/apps/generic-mcp-connect.ts
++++ b/ui/src/pages/apps/generic-mcp-connect.ts
+@@ -1,3 +1,4 @@
++import { appPath } from "@/lib/deployment-base-path";
+ import {
+   checkMcpRemoteHeaderName,
+   checkMcpRemoteHeaderValue,
+@@ -53,7 +54,7 @@ export function oauthCallbackUrlForBrowser(
+   serverCallbackUrl?: string,
+ ): string {
+   if (serverCallbackUrl) return serverCallbackUrl;
+-  const callbackUrl = new URL("/api/tools/oauth/callback", origin);
++  const callbackUrl = new URL(appPath("/api/tools/oauth/callback"), origin);
+   const hostname = callbackUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+   if (
+     callbackUrl.protocol === "http:"
+diff --git a/ui/src/plugins/bridge.ts b/ui/src/plugins/bridge.ts
+index 45d00aec..0ee203db 100644
+--- a/ui/src/plugins/bridge.ts
++++ b/ui/src/plugins/bridge.ts
+@@ -1,7 +1,8 @@
+ /**
+  * Plugin UI bridge runtime — concrete implementations of the bridge hooks.
+  *
+- * Plugin UI bundles import `usePluginData`, `usePluginAction`, and
++ * Plugin UI bundles import { appPath, appPathname } from "@/lib/deployment-base-path";
++import `usePluginData`, `usePluginAction`, and
+  * `useHostContext` from `@paperclipai/plugin-sdk/ui`.  Those are type-only
+  * declarations in the SDK package. The host provides the real implementations
+  * by injecting this bridge runtime into the plugin's module scope.
+@@ -274,7 +275,7 @@ function sameOriginPathFromHref(href: string): string | null {
+   try {
+     const url = new URL(href, window.location.origin);
+     if (url.origin !== window.location.origin) return null;
+-    return `${url.pathname}${url.search}${url.hash}`;
++    return `${appPathname(url.pathname)}${url.search}${url.hash}`;
+   } catch {
+     return null;
+   }
+@@ -529,7 +530,7 @@ export function useHostNavigation(): HostNavigation {
+       const sameOriginPath = sameOriginPathFromHref(href);
+       if (sameOriginPath === null) {
+         const safeHref = safeExternalHttpUrl(href);
+-        if (safeHref) window.location.assign(safeHref);
++        if (safeHref) window.location.assign(appPath(safeHref));
+         return;
+       }
+       routerNavigate(sameOriginPath, options as NavigateOptions | undefined);
+@@ -641,7 +642,7 @@ export function usePluginStream<T = unknown>(
+ 
+     const params = new URLSearchParams({ companyId: effectiveCompanyId });
+     const source = new EventSource(
+-      `/api/plugins/${encodeURIComponent(pluginId)}/bridge/stream/${encodeURIComponent(channel)}?${params.toString()}`,
++      appPath(`/api/plugins/${encodeURIComponent(pluginId)}/bridge/stream/${encodeURIComponent(channel)}?${params.toString()}`),
+       { withCredentials: true },
+     );
+     sourceRef.current = source;
+diff --git a/ui/vite.config.ts b/ui/vite.config.ts
+index 623328f6..68c88860 100644
+--- a/ui/vite.config.ts
++++ b/ui/vite.config.ts
+@@ -8,9 +8,13 @@ import { serviceWorkerBuildIdPlugin } from "./src/lib/vite-sw-build-id";
+ import { readBrowserBuildCommit } from "./src/lib/vite-build-commit";
+ import { preloadIssueDetail } from "./src/lib/vite-issue-detail-preload";
+ 
+-const apiProxy = createApiProxy();
++import { normalizeDeploymentBasePath } from "../packages/shared/src/deployment-base-path";
++
++const base = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH) + "/";
++const apiProxy = createApiProxy(undefined, base.slice(0, -1));
+ 
+ export default defineConfig(({ mode }) => ({
++  base,
+   define: {
+     __PAPERCLIP_BUILD_COMMIT__: JSON.stringify(
+       readBrowserBuildCommit(__dirname),
