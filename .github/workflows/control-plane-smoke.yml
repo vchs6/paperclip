@@ -1,0 +1,56 @@
+name: Control plane smoke test
+on:
+  push:
+    branches: [verify/pr24406-control-plane]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build the control plane image
+        run: |
+          docker buildx build --load --progress=plain -f Dockerfile.control-plane \
+            --build-arg PAPERCLIP_BASE_PATH=/tools/paperclip \
+            -t paperclip-control-plane:smoke .
+          docker image inspect paperclip-control-plane:smoke --format '{{.Size}}'
+      - name: Start PostgreSQL and Paperclip
+        run: |
+          docker run -d --name smoke-postgres --network host \
+            -e POSTGRES_USER=paperclip -e POSTGRES_PASSWORD=smoke-only -e POSTGRES_DB=paperclip postgres:17
+          for attempt in $(seq 1 30); do
+            if docker exec smoke-postgres pg_isready -U paperclip -d paperclip; then break; fi
+            sleep 2
+          done
+          docker exec smoke-postgres pg_isready -U paperclip -d paperclip
+          docker run -d --name smoke-paperclip --network host \
+            -e HOST=127.0.0.1 -e PORT=3100 \
+            -e DATABASE_URL=postgres://paperclip:smoke-only@127.0.0.1:5432/paperclip \
+            -e PAPERCLIP_MIGRATION_AUTO_APPLY=true \
+            -e BETTER_AUTH_SECRET="$(openssl rand -hex 32)" paperclip-control-plane:smoke
+          curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:3100/tools/paperclip/api/health
+      - name: Verify deep links, assets, and the bundled Kubernetes plugin
+        run: |
+          base=http://127.0.0.1:3100/tools/paperclip
+          curl -fsS "$base/PAP/issues/PAP-1" > /tmp/paperclip-page.html
+          asset=$(sed -nE 's/.*src="(\/tools\/paperclip\/assets\/[^"]+\.js)".*/\1/p' /tmp/paperclip-page.html | head -1)
+          test -n "$asset"
+          curl -fsS "http://127.0.0.1:3100$asset" -o /dev/null
+          curl -fsS "$base/api/auth/get-session" -o /dev/null
+          docker exec smoke-paperclip node --input-type=module -e '
+            const manifest = (await import("./packages/plugins/sandbox-providers/kubernetes/dist/manifest.js")).default;
+            const plugin = (await import("./packages/plugins/sandbox-providers/kubernetes/dist/plugin.js")).default;
+            if (!manifest.environmentDrivers.some(driver => driver.driverKey === "kubernetes")) process.exit(1);
+            if (typeof plugin.definition.onEnvironmentProbe !== "function") process.exit(1);
+          '
+          for attempt in $(seq 1 30); do
+            status=$(docker exec smoke-postgres psql -U paperclip -d paperclip -Atc "select status from plugins where plugin_key = 'paperclip.kubernetes-sandbox-provider'")
+            if [ "$status" = ready ]; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Print container diagnostics
+        if: failure()
+        run: docker logs smoke-paperclip 2>&1 || true
