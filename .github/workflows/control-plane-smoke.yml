@@ -59,7 +59,7 @@ jobs:
           kubectl -n agent-sandbox-system wait --for=condition=Available deployment --all --timeout=180s
           docker build -t localhost/paperclip-smoke-agent:1 - <<'DOCKER'
           FROM alpine:3.22
-          RUN apk add --no-cache tini
+          RUN apk add --no-cache tini && ln -s /sbin/tini /usr/bin/tini
           DOCKER
           kind load docker-image --name paperclip-smoke localhost/paperclip-smoke-agent:1
           docker exec -i smoke-paperclip node --input-type=module -e '
