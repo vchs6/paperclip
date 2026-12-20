@@ -1,8 +1,8 @@
 # Environment task API
 
 An environment driver can provide a Runner task through a worker hook.
-The task API has no shell command. Its optional file-read operation is scoped
-to the active task workspace.
+The task API has no shell command. Its optional file-read and file-write
+operations are scoped to the active task workspace.
 
 This API is a server and worker contract. The [native execution integration](PLUGIN_RUNNER_EXECUTION.md)
 connects a task-capable environment to a Runner run.
@@ -40,6 +40,7 @@ See [the schemas](../../packages/plugins/sdk/src/environment-tasks.ts) for all f
 | `status` | `status` | Report the phase and observed process termination. |
 | `check_project_auth` | `project_auth` | Validate the prepared project configuration before managed credential transfer. |
 | `read_file` | `file` | Read one bounded, task-scoped file from the active task. |
+| `write_file` | `file_write` | Create one bounded, verified file in the active task's workspace. Never replaces a file. |
 | `read_state` | `state` | Read the exact retained Runner checkpoint. |
 | `archive_state` | `state` | Archive suspended authority with an idempotent archive key. Keep provider session files. |
 | `credentials` | `credentials` | Return the selected account after process termination. |
@@ -365,8 +366,15 @@ Core can then send the `prepare` operation before `submit`.
 
 The requirements contain the provider, model, policy, run identity, instructions,
 and runtime context. They do not contain provider credentials or executable
-choices. Resource paths identify source locations. The plugin must resolve them
-for its execution environment.
+choices. During version 1 `prepare`, Core must make each assigned instruction
+and skill bundle readable at its `bundle.rootPath` on the plugin worker host.
+This includes the selected version's relative files and executable bits, even
+on the first call with an empty cache. Core owns the source and its storage.
+
+The plugin treats these paths as read-only. It resolves the files for its
+execution environment during preparation. It must not assume that the paths
+remain available after the call. If a source is unavailable, fail preparation
+instead of substituting a newer version or dropping the assignment.
 
 The result contains a configuration ID, requirements digest, and provider
 descriptor. The schema is `paperclip.runner.launch-requirements.v1`.
@@ -575,6 +583,36 @@ while being read. Return canonical base64, byte size, and a SHA-256 digest in a
 before publishing it. Deliverables additionally verify the caller's expected
 size and digest. Providers without this operation fail closed; Core never falls
 back to reading remote paths on the server. Existing artifact uploads are unchanged.
+
+Core uses `write_file` for `download_artifact` when a plugin owns execution and
+advertises `workspaceFileWriteVersion: 1` in `describe`. Without it, the run is
+not offered `download_artifact`. The request carries the same submitted Runner
+identity and validated project IDs as `read_file`, a canonical workspace-relative
+path (absolute paths are invalid), canonical base64 bytes, their byte size (at
+most 10 MiB) and SHA-256 digest, and a `mode`:
+
+- `create` makes the file only when the path is absent. Write to private staging
+  in the same directory, verify the size and digest, and publish without
+  replacing anything, so a partial file is never visible at the path. When a file
+  is already there, answer `identical` if it holds exactly these bytes, otherwise
+  `conflict`, and leave it untouched.
+- `verify` writes nothing. Answer `identical`, `conflict`, or `missing` for the
+  file now at the path. Core uses it to settle a retried call whose earlier
+  outcome is unknown, so treat `missing` as final: serialize `write_file` per
+  task and path, and answer `verify` only after every earlier `create` for that
+  path has published or can no longer publish. A `create` that outlives Core's
+  call (for example after a timeout) must still be fenced this way, for example
+  by holding a per-path lock through publication or by cancelling the earlier
+  write before answering.
+
+The parent directory must already exist. Reject inactive tasks, path escapes,
+symlinks anywhere on the path, non-regular files, `.git` and Paperclip-owned
+paths, and protected credentials, as `read_file` does. For `created` and
+`identical`, return the byte size and SHA-256 digest of the file now at the path
+in a `file_write` result for the same task. Core verifies them against the
+request and rechecks the run's authority before and after the transfer. Any
+other failure is reported to the agent as an unconfirmed install that it can
+retry with the same identity.
 
 ## Supported adapters
 
