@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "@/lib/router";
@@ -143,7 +144,7 @@ export function AuthPage() {
           <form
             className="mt-6 space-y-4"
             method="post"
-            action={mode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email"}
+            action={appPath(mode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email")}
             onSubmit={(event) => {
               event.preventDefault();
               if (mutation.isPending) return;

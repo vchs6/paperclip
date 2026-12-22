@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AGENT_ADAPTER_TYPES } from "@paperclipai/shared";
@@ -717,7 +718,7 @@ export function InviteLandingPage() {
                 <form
                   className="space-y-4"
                   method="post"
-                  action={authMode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email"}
+                  action={appPath(authMode === "sign_up" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email")}
                   onSubmit={(event) => {
                     event.preventDefault();
                     if (authMutation.isPending) return;

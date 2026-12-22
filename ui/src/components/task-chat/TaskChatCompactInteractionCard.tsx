@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
@@ -1761,7 +1762,7 @@ function ItemVerdictsCard({
           <Link to={itemHref} disableIssueQuicklook className="text-xs font-medium text-primary hover:underline">Open</Link>
         ) : itemHref ? (
           <a
-            href={itemHref}
+            href={appPath(itemHref)}
             target="_blank"
             rel="noreferrer"
             className="text-xs font-medium text-primary hover:underline"

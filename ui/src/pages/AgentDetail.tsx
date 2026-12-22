@@ -1,4 +1,5 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
@@ -1088,7 +1089,7 @@ export function AgentDetail() {
                   compact
                 />
               ) : agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
-                ? <img src={`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`} className="-ml-0.5 size-4" alt="" />
+                ? <img src={appPath(`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`)} className="-ml-0.5 size-4" alt="" />
                 : null}
               <span>{headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span>
             </Link>

@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useId, useState, type MouseEvent } from "react";
 import { ArrowUpRight, X } from "lucide-react";
 import { ANNOUNCEMENT_ANIMATION_CSP, type Announcement, type AnnouncementAction } from "@paperclipai/shared";
@@ -31,7 +32,7 @@ function Action({ action, primary, onClick }: { action: AnnouncementAction; prim
 export function AnnouncementCard({ announcement, onDismiss, imageSrc, animationSrc, className }: AnnouncementCardProps) {
   const titleId = useId();
   const [failedImage, setFailedImage] = useState<string | null>(null);
-  const src = imageSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/image`;
+  const src = appPath(imageSrc ?? `/api/announcements/${encodeURIComponent(announcement.id)}/image`);
   const showImage = Boolean(announcement.image && failedImage !== src);
   const animationDocument = useAnnouncementAnimation(announcement, animationSrc);
   const showAnimation = Boolean(animationDocument);

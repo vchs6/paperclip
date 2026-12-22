@@ -2,6 +2,7 @@ import { textAsUuid } from "../database-id-filter.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
 import { assertSupportSessionMayMintCredentials, googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
@@ -10714,7 +10715,7 @@ export function createToolGatewayService(
       "gatewayPublicId" | "name"
     >,
   ): ToolMcpGatewayClientSnippet[] {
-    const endpoint = gatewayEndpointPath(gateway.gatewayPublicId);
+    const endpoint = withDeploymentBasePath(gatewayEndpointPath(gateway.gatewayPublicId), normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH));
     const bearerPlaceholder = "pcgw_...";
     return [
       {

@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type {
@@ -1235,7 +1236,7 @@ export function CompanyExport() {
             selectedFile={selectedFile}
             content={previewContent}
             allFiles={effectiveFiles}
-            orgChartPreviewUrl={`/api/companies/${encodeURIComponent(selectedCompanyId)}/org.svg`}
+            orgChartPreviewUrl={appPath(`/api/companies/${encodeURIComponent(selectedCompanyId)}/org.svg`)}
             onSkillClick={handleSkillClick}
           />
           {exportPreviewMutation.isPending ? (

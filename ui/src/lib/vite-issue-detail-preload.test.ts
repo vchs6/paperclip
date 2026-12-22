@@ -29,9 +29,11 @@ function bootstrap(
   responseOk = true,
   cacheControl = "public, max-age=31536000, immutable",
   search = "",
-  storageEntries?: Record<string, string>,
+  storageEntriesOrBase?: Record<string, string> | string,
+  base = "/",
 ) {
-  const hook = preloadIssueDetail().transformIndexHtml;
+  const plugin = preloadIssueDetail();
+  const hook = plugin.transformIndexHtml;
   if (typeof hook !== "function") throw new Error("Missing HTML transform");
   const tags = hook.call({} as never, "", { bundle: { detail: {
     type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"],
@@ -42,6 +44,8 @@ function bootstrap(
   const links: { rel: string; href: string; crossOrigin: string }[] = [];
   const fetches: unknown[][] = [];
   const listeners = new Map<string, (event: unknown) => void>();
+  const storageEntries = typeof storageEntriesOrBase === "object" ? storageEntriesOrBase : undefined;
+  const effectiveBase = typeof storageEntriesOrBase === "string" ? storageEntriesOrBase : base;
   const mockStorage = storageEntries ? makeMockStorage(storageEntries) : undefined;
   const win: Record<string, unknown> = {
     addEventListener: (name: string, listener: (event: unknown) => void) => listeners.set(name, listener),
@@ -62,6 +66,7 @@ function bootstrap(
     },
     window: win,
     document: {
+      querySelector: (selector: string) => selector === 'meta[name="paperclip-base-path"]' && effectiveBase !== "/" ? { content: effectiveBase.replace(/\/$/, "") } : null,
       createElement: () => ({}),
       head: { appendChild: (link: typeof links[number]) => links.push(link) },
       addEventListener: (name: string, listener: (event: unknown) => void) => listeners.set(name, listener),
@@ -275,7 +280,7 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
-      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+      document: { querySelector: () => null, createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
     });
     return links.map((link) => link.href);
   };
@@ -325,7 +330,7 @@ it("preloads the Issues and Inbox collection chunks on hard loads without preloa
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
-      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+      document: { querySelector: () => null, createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
     });
     return links.map((link) => link.href);
   };
@@ -392,7 +397,7 @@ it("excludes lazy-only editor chunks (MarkdownEditor, CodeMirror, Lexical) and t
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
-      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+      document: { querySelector: () => null, createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
     });
     return links.map((link) => link.href);
   };
@@ -429,7 +434,7 @@ it("preserves 401 and 403 HTTP status markers on early agent-chat bootstrap resp
         return Promise.resolve({ ok: true, status: 200, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) });
       },
       window: win,
-      document: { createElement: () => ({}), head: { appendChild: () => {} }, addEventListener: () => {} },
+      document: { querySelector: () => null, createElement: () => ({}), head: { appendChild: () => {} }, addEventListener: () => {} },
     });
     const early = win[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] as { promise: Promise<unknown> } | undefined;
     return early?.promise;
@@ -438,4 +443,16 @@ it("preserves 401 and 403 HTTP status markers on early agent-chat bootstrap resp
   await expect(runBootstrapStatus(401)).resolves.toEqual({ __earlyBootstrapHttpStatus: 401 });
   await expect(runBootstrapStatus(403)).resolves.toEqual({ __earlyBootstrapHttpStatus: 403 });
   await expect(runBootstrapStatus(500)).resolves.toBeNull();
+
+});
+
+it("includes the deployment path in task assets and early API requests", () => {
+  const page = bootstrap("/tools/paperclip/PAP/issues/PAP-1", {}, true, undefined, "", "/tools/paperclip/");
+  expect(page.links.map(link => link.href)).toEqual(["/tools/paperclip/assets/issue-detail-fixture.js"]);
+  expect(page.fetches.some(args => args[0] === "/tools/paperclip/api/issues/PAP-1/chat-bootstrap")).toBe(true);
+});
+
+it("includes the deployment path in an early Mine snapshot request", () => {
+  const page = bootstrap("/tools/paperclip/PAP/inbox/mine", {}, true, undefined, "", "/tools/paperclip/");
+  expect(page.fetches.some(args => args[0] === "/tools/paperclip/api/companies/by-prefix/PAP/inbox/mine")).toBe(true);
 });

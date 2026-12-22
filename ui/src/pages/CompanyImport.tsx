@@ -1,4 +1,5 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -1875,7 +1876,7 @@ export function CompanyImport() {
               data-testid="import-expired-open-company"
               // Force a fresh dashboard load so newly imported agents are
               // immediately visible (same reason as the full-outcome CTA).
-              onClick={() => window.location.assign(importOutcome.dashboardPath!)}
+              onClick={() => window.location.assign(appPath(importOutcome.dashboardPath!))}
             >
               Open organization dashboard
             </Button>
@@ -1993,7 +1994,7 @@ export function CompanyImport() {
           <Button
             size="sm"
             variant="outline"
-            onClick={() => window.location.assign(dashboardPath)}
+            onClick={() => window.location.assign(appPath(dashboardPath))}
           >
             Go to dashboard
           </Button>

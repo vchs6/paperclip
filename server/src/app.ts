@@ -1,3 +1,5 @@
+import { deploymentRedirect } from "./http/deployment-redirect.js";
+import { normalizeDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
 import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -38,7 +40,7 @@ import { registerChatDeliveryWork } from "./services/chat-delivery-work.js";
 import { registerBrowserUseCleanup } from "./services/browser-use-work.js";
 import { browserUseService } from "./services/browser-use.js";
 import { slackToolRoutes } from "./routes/slack-tools.js";
-import { createPublicMcpOAuth, livePublicMcpConfig, publicMcpConfig } from "./services/public-mcp/oauth.js";
+import { createPublicMcpOAuth, liveDotPublicMcpConfig, livePublicMcpConfig, publicMcpConfig } from "./services/public-mcp/oauth.js";
 import { createDotPrincipalHttp } from "./modules/external-agents/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "./services/dot-runner-broker.js";
 import { agentProfileAvatarRoutes } from "./routes/agent-profile-avatar.js";
@@ -51,7 +53,7 @@ import { dotRunnerRoutes } from "./routes/dot-runner.js";
 import { createPublicMcpTransfers } from "./services/public-mcp/file-transfers.js";
 import { createMcpApiDispatch, createPublicMcpExecutor } from "./services/public-mcp/capabilities.js";
 import { createPublicMcpEvents, type PublicMcpEvents } from "./services/public-mcp/events.js";
-import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/public-mcp.js";
+import { publicMcpIngressRoutes, publicMcpManagementRoutes, publicMcpStatusRoutes } from "./routes/public-mcp.js";
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
 import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
@@ -73,7 +75,6 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Db } from "@paperclipai/db";
 import {
-  DOT_RUNNER_MCP_PATH,
   PUBLIC_MCP_PATH,
   derivePaperclipViteHmrPort,
   type DeploymentExposure,
@@ -561,6 +562,8 @@ export async function createApp(
   applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
   applyBaselineSecurityHeaders(app);
   app.use("/api", apiDefaultSecurityHeadersMiddleware());
+  const deploymentPrefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+  app.use(deploymentRedirect(deploymentPrefix));
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
@@ -643,13 +646,14 @@ export async function createApp(
       bindHost: opts.bindHost,
     }),
   );
-  let mcpConfig: ReturnType<typeof publicMcpConfig> = null;
+  let mcpConfig: ReturnType<typeof livePublicMcpConfig> | null = null;
   try {
     const startupMcpConfig = publicMcpConfig(process.env, opts.authPublicBaseUrl);
     mcpConfig = startupMcpConfig && livePublicMcpConfig(
       () => runtimeCanonicalOrigin() ?? startupMcpConfig.origin,
       PUBLIC_MCP_PATH,
       startupMcpConfig.authorizationOrigin,
+      startupMcpConfig.basePath,
     );
   }
   catch { logger.warn("Assistant connections require an HTTPS public URL (HTTP loopback is allowed for development)."); }
@@ -833,7 +837,10 @@ export async function createApp(
   // Mount API routes
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
-  api.use(boardMutationGuard());
+  const agentAvatars = agentAvatarRoutes();
+  api.use(agentAvatars.router);
+  api.use(boardMutationGuard({ authPublicBaseUrl: opts.authPublicBaseUrl }));
+  api.use(publicMcpStatusRoutes(publicMcpOAuth));
   api.use("/health", health);
   api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
@@ -1230,7 +1237,7 @@ export async function createApp(
     const transfers = createPublicMcpTransfers(db, publicMcpOAuth, dispatch, opts.storageService);
     publicMcpIngress.use(transfers.router);
     publicMcpIngress.use(publicMcpIngressRoutes(publicMcpOAuth, createPublicMcpExecutor(db, publicMcpOAuth, dispatch, transfers), publicMcpEvents));
-    const dotOAuth = createPublicMcpOAuth(db, livePublicMcpConfig(() => publicMcpOAuth.config.origin, DOT_RUNNER_MCP_PATH, publicMcpOAuth.config.authorizationOrigin));
+    const dotOAuth = createPublicMcpOAuth(db, liveDotPublicMcpConfig(publicMcpOAuth.config));
     dotPrincipalOAuth = dotOAuth;
     dotMcpEvents = createPublicMcpEvents(db, dotOAuth, dispatch, { enableDotRunner: true, isBackgroundWorkEnabled: () => !isWarmStandby() && !isIdleTaskDrainActive() });
     const grokTransfers = createPublicMcpTransfers(db, dotOAuth, dispatch, opts.storageService, { pathPrefix: "/mcp/runner/files",

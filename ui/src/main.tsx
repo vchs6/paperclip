@@ -4,6 +4,7 @@ import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
 import { lazy, StrictMode, Suspense, useEffect } from "react";
 import * as ReactDOM from "react-dom";
+import { deploymentBasePath } from "@/lib/deployment-base-path";
 import { BrowserRouter } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
@@ -160,7 +161,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
       <QueryClientProvider client={queryClient}>
         <SentryGate />
         <ThemeProvider>
-          <BrowserRouter>
+          <BrowserRouter basename={deploymentBasePath || "/"}>
             <CompanyProvider>
               <Suspense fallback={null}>
                 <ReplayWorkContentVisibility />

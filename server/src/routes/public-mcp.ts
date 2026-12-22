@@ -1,4 +1,5 @@
 import { isCloudSupportSession, SUPPORT_SESSION_CREDENTIALS_MESSAGE } from "../services/cloud-support-session.js";
+import { stripDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import {cloudEventAuthoritySchema} from "../services/public-mcp/cloud-event-authority.js";
 import { HttpError } from "../errors.js";
 import { verifyMcpDeviceMintContext } from "../services/public-mcp/device-mint-authority.js";
@@ -44,11 +45,12 @@ function authRateLimit(): RequestHandler {
 
 export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnType<typeof createPublicMcpExecutor>, events?: PublicMcpEvents, extension?: PublicMcpToolExtension) {
   const router = Router();
-  const endpoint = new URL(oauth.config.resource).pathname;
+  const basePath = oauth.config.basePath ?? "";
+  const endpoint = stripDeploymentBasePath(new URL(oauth.config.resource).pathname, basePath);
   const agentConnection = endpoint === DOT_RUNNER_MCP_PATH;
   const oauthPath = agentConnection ? endpoint + "/oauth" : "/mcp/oauth";
-  const metadataPath = "/.well-known/oauth-authorization-server" + (agentConnection ? oauthPath : "");
-  const resourceMetadata = () => oauth.config.origin + "/.well-known/oauth-protected-resource" + endpoint;
+  const metadataPath = "/.well-known/oauth-authorization-server" + basePath + (agentConnection ? oauthPath : "");
+  const resourceMetadata = () => oauth.config.origin + "/.well-known/oauth-protected-resource" + basePath + endpoint;
   if (!agentConnection) router.get(["/mcp/setup", "/mcp/setup.md"], async (req, res) => {
     await oauth.assertEnabled();
     const company = z.uuid().optional().safeParse(req.query.company);
@@ -78,7 +80,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     const authorizationOrigin = oauth.config.authorizationOrigin ?? origin;
     const key = `${origin}\0${authorizationOrigin}`;
     if (cachedDiscovery?.key === key) return cachedDiscovery;
-    const entries = mcpDiscoveryDocuments({ origin, authorizationOrigin, profiles: [discoveryProfile] });
+    const entries = mcpDiscoveryDocuments({ origin, authorizationOrigin, profiles: [discoveryProfile] }, basePath);
     cachedDiscovery = { key, entries, byPath: new Map(entries.map((entry) => [entry.path, entry.document])) };
     return cachedDiscovery;
   };
@@ -208,6 +210,15 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     await transport.handleRequest(req, res, req.body);
   });
   router.use(oauthErrors);
+  return router;
+}
+
+export function publicMcpStatusRoutes(oauth: PublicMcpOAuth | null) {
+  const router = Router();
+  router.get("/mcp/status", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ enabled: oauth !== null });
+  });
   return router;
 }
 

@@ -1,5 +1,6 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { brandChipBadge } from "@/lib/status-colors";
+import { appPath } from "@/lib/deployment-base-path";
 import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
@@ -1828,7 +1829,7 @@ function RequestConfirmationTargetChip({
   if (!href) return <span className={className}>{content}</span>;
   if (target.type === "issue_attachment" || /^https?:\/\//i.test(href)) {
     return (
-      <a href={href} target="_blank" rel="noreferrer" className={className}>
+      <a href={appPath(href)} target="_blank" rel="noreferrer" className={className}>
         {content}
       </a>
     );

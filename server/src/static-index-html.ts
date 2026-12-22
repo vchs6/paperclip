@@ -1,3 +1,4 @@
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import fs from "node:fs";
 import path from "node:path";
 import { applyRouteOpenGraph } from "./open-graph.js";
@@ -8,6 +9,12 @@ export function readBrandedStaticIndexHtml(
   pathname = "/",
   publicOrigin?: string | null,
 ): string {
-  const branded = applyUiBranding(fs.readFileSync(path.join(uiDist, "index.html"), "utf-8"));
+  const prefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+  const html = fs.readFileSync(path.join(uiDist, "index.html"), "utf-8");
+  const assets = html.replace(/<(script|link)\b[^>]*>/gi, (tag) =>
+    tag.replace(/\b(src|href)="(?:\.\/|\/(?!\/))([^"]+)"/g,
+      (_match, attribute: string, asset: string) => `${attribute}="${withDeploymentBasePath("/" + asset, prefix)}"`));
+  const branded = applyUiBranding(assets.replace(/<head>/i,
+    (head) => `${head}\n    <meta name="paperclip-base-path" content="${prefix}" />`));
   return applyRouteOpenGraph(branded, pathname, publicOrigin);
 }

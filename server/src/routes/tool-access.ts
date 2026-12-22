@@ -1,3 +1,4 @@
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
@@ -648,7 +649,8 @@ export function toolAccessRoutes(
         { code: "oauth_redirect_origin_unsupported" },
       );
     }
-    return new URL("/api/tools/oauth/callback", baseUrl).toString();
+    const prefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+    return new URL(withDeploymentBasePath("/api/tools/oauth/callback", prefix), baseUrl).toString();
   }
 
   function oauthBrowserOrigin(req: Request) {
@@ -1871,7 +1873,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const acceptsHtml = req.get("accept")?.includes("text/html") === true;
     if (acceptsHtml && isCrossSiteOAuthCallbackNavigation(req)) {
       // State is only peeked above, so the same-origin repeat still owns it.
-      sendHardenedOAuthHtml(res, oauthCallbackInterstitialHtml(req.originalUrl));
+      const prefix = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH);
+      const continuePath = withDeploymentBasePath(req.originalUrl, prefix);
+      sendHardenedOAuthHtml(res, oauthCallbackInterstitialHtml(continuePath));
       return;
     }
     let result: Awaited<ReturnType<typeof svc.completeOAuthCallback>>;

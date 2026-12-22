@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { AgentIdentity } from "./AgentIdentity";
 import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -912,7 +913,7 @@ export function CommentThread({
       setHighlightCommentId(null);
       hasScrolledRef.current = false;
       if (typeof window !== "undefined") {
-        window.history.replaceState(null, "", `${location.pathname}${location.search}`);
+        window.history.replaceState(null, "", appPath(`${location.pathname}${location.search}`));
       }
       return;
     }

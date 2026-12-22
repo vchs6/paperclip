@@ -35,6 +35,7 @@ node scripts/record-build-inputs.mjs --finish
 SH
 
 ARG PAPERCLIP_BUILD_COMMIT
+ARG PAPERCLIP_BUNDLED_PLUGINS="kubernetes"
 RUN pnpm --filter @paperclipai/ui build \
   && pnpm --filter @paperclipai/plugin-sdk build \
   && PAPERCLIP_RUNNER_VENDOR_REQUIRE_CURRENT=1 PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build \
@@ -44,13 +45,35 @@ RUN pnpm --filter @paperclipai/ui build \
 
 RUN <<'SH'
 set -eu
+for name in $PAPERCLIP_BUNDLED_PLUGINS; do
+  case "$name" in
+    ""|*[!a-z0-9-]*) echo "Invalid sandbox plugin: $name" >&2; exit 1 ;;
+  esac
+  dir="packages/plugins/sandbox-providers/$name"
+  test -f "$dir/package.json" || { echo "Unknown sandbox plugin: $name" >&2; exit 1; }
+  pnpm -C "$dir" install --ignore-workspace --no-lockfile
+  node --input-type=module -e 'import { linkSdkInto } from "./scripts/link-plugin-dev-sdk.mjs"; linkSdkInto(process.argv[1]);' "$dir"
+  pnpm -C "$dir" build
+  test -f "$dir/dist/manifest.js"
+  test -f "$dir/dist/worker.js"
+done
+SH
+
+RUN <<'SH'
+set -eu
 find /app -type d -name node_modules -prune -exec rm -rf {} +
 pnpm install --prod --offline --frozen-lockfile --ignore-scripts
-rm -rf cli server/provider-assets server/dist/vendor/paperclip-runner/bin \
+for name in $PAPERCLIP_BUNDLED_PLUGINS; do
+  dir="packages/plugins/sandbox-providers/$name"
+  pnpm -C "$dir" install --ignore-workspace --no-lockfile --prod --prefer-offline --ignore-scripts
+  node --input-type=module -e 'import { linkSdkInto } from "./scripts/link-plugin-dev-sdk.mjs"; linkSdkInto(process.argv[1]);' "$dir"
+  test -f "$dir/node_modules/@paperclipai/plugin-sdk/dist/index.js"
+done
+rm -rf .pnpm-store cli server/provider-assets server/dist/vendor/paperclip-runner/bin \
   packages/paperclip-runner/provider-assets packages/paperclip-runner/dist/bin \
   packages/paperclip-runner/runner/target docker/remote-runtimes
 node --input-type=module <<'JS'
-import { readdir, readFile, rm } from "node:fs/promises";
+import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const executables = new Set(["acpx", "claude", "claude-agent-acp", "codex", "codex-acp", "copilot", "gemini", "kimi", "opencode"]);
@@ -72,11 +95,15 @@ async function strip(directory, parent = "") {
     if (entry.isDirectory()) await strip(path, entry.name);
   }
 }
+const sharedManifestPath = "/app/packages/shared/package.json";
+const sharedManifest = JSON.parse(await readFile(sharedManifestPath, "utf8"));
+sharedManifest.exports = sharedManifest.publishConfig.exports;
+await writeFile(sharedManifestPath, JSON.stringify(sharedManifest, null, 2) + "\n");
 await strip("/app");
 JS
 SH
 
-FROM node:24-trixie-slim
+FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
 WORKDIR /app
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl git tini \

@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { appPath } from "@/lib/deployment-base-path";
 import { createUuid } from "@/lib/uuid";
 import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
@@ -6328,7 +6329,7 @@ export function IssueChatThread({
           window.history.replaceState(
             null,
             "",
-            `${location.pathname}${location.search}`,
+            appPath(`${location.pathname}${location.search}`),
           );
         }
         return;

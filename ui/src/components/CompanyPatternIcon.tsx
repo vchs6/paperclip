@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import { useEffect, useMemo, useState } from "react";
 import { withAssetThumbnailSize } from "@paperclipai/shared";
 import { cn } from "../lib/utils";
@@ -178,7 +179,7 @@ export function CompanyPatternIcon({
     >
       {logo ? (
         <img
-          src={logo}
+          src={logo.startsWith("/api/assets/") ? appPath(logo) : logo}
           alt={`${companyName} logo`}
           onError={() => setImageError(true)}
           className={cn(

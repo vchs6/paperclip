@@ -686,6 +686,9 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
       }
       const windows = () => db.select({ companyId: chatSdkState.companyId }).from(chatSdkState).where(and(
         inArray(chatSdkState.endpointId, ids), eq(chatSdkState.stateKey, "paperclip:github-webhook-recovery:v1")));
+      await db.update(chatEndpoints).set({ status: "paused" }).where(and(
+        eq(chatEndpoints.provider, "github"), eq(chatEndpoints.status, "active")));
+      await db.update(chatEndpoints).set({ status: "active" }).where(inArray(chatEndpoints.id, ids));
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });

@@ -1,3 +1,4 @@
+import { appPath } from "@/lib/deployment-base-path";
 import type { CSSProperties } from "react";
 import {
   parseAgentMentionHref,
@@ -113,7 +114,7 @@ export function mentionChipInlineStyle(mention: ParsedMentionChip): CSSPropertie
   if (mention.kind === "agent") {
     const appearance = resolveAgentAppearance(mention.appearance, mention.agentId);
     const { src, transform } = staticAgentAvatar(appearance, 16, 2);
-    style["--paperclip-mention-avatar-image"] = `url("${src}")`;
+    style["--paperclip-mention-avatar-image"] = `url("${appPath(src)}")`;
     if (transform) style["--paperclip-mention-avatar-transform"] = transform;
   }
 

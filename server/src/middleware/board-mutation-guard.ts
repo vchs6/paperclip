@@ -234,6 +234,7 @@ function trustedOriginsForRequest(
     allowedHostnames?: readonly string[];
     trustProxy?: TrustProxyPolicy;
     fileConfig?: PaperclipConfig | null;
+    authPublicBaseUrl?: string;
   },
 ) {
   const configured = resolveConfiguredOriginPolicy(opts?.fileConfig);
@@ -258,6 +259,10 @@ function trustedOriginsForRequest(
   // not match the public URL (for example when TLS terminates at the
   // edge and the inbound Host is an internal service name). Trust the
   // explicitly-configured PAPERCLIP_PUBLIC_URL when it's set.
+  const authPublicOrigin = parseOrigin(opts?.authPublicBaseUrl);
+  if (authPublicOrigin && (!httpsRequired || authPublicOrigin.startsWith("https://"))) {
+    origins.add(authPublicOrigin);
+  }
   for (const publicOrigin of configured.publicOrigins) {
     if (!httpsRequired || publicOrigin.startsWith("https://")) {
       origins.add(publicOrigin);
@@ -302,6 +307,7 @@ export function trustedWebSocketUpgradeOrigin(
 export type BoardMutationGuardOptions = {
   allowedHostnames?: readonly string[];
   trustProxy?: TrustProxyPolicy;
+  authPublicBaseUrl?: string;
 };
 
 /**
@@ -324,7 +330,8 @@ export function trustedBoardMutationOrigin(
   return null;
 }
 
-export function boardMutationGuard(opts?: BoardMutationGuardOptions): RequestHandler {
+export function boardMutationGuard(options?: BoardMutationGuardOptions | string): RequestHandler {
+  const opts = typeof options === "string" ? { authPublicBaseUrl: options } : options;
   const setupFileConfig = reloadStartupOriginConfigFile();
   return (req, res, next) => {
     if (SAFE_METHODS.has(req.method.toUpperCase())) {
