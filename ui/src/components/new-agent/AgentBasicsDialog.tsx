@@ -807,6 +807,10 @@ export function AgentBasicsDialog({
                       environmentId={environmentId ?? undefined}
                       value={advancedBinding}
                       preferAdvanced
+                      onUseHarnessAuth={["pi_local", "opencode_local"].includes(connectionAdapter) ? () => {
+                        setAdvancedBinding(undefined);
+                        setSaveError(null);
+                      } : undefined}
                       onChange={(next) => {
                         if (next.mode !== "router") setAdvancedBinding(next);
                         setSaveError(null);

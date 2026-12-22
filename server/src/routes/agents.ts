@@ -6318,7 +6318,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       await assertAntigravityCandidateCoversEnvironment(existing.companyId, requestedAdapterType, nextAiConfig,
         hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId);
     }
-    if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
+    // An explicit null means the operator chose harness-owned authentication.
+    // Omitted aiConnection continues to preserve a compatible existing binding
+    // when runtime settings are patched for another reason.
+    const clearAiConnection = requestedRuntimeConfig?.aiConnection === null;
+    if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection && !clearAiConnection
       && !isAgentSetupDraft(existing)) {
       const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
       if (existingBinding && agentHarnessType(existing.adapterType, existing.adapterConfig) === agentHarnessType(requestedAdapterType, nextAiConfig)
@@ -6327,6 +6331,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         requestedRuntimeConfig.aiConnection = existingBinding;
       }
     }
+    if (clearAiConnection && requestedRuntimeConfig) delete requestedRuntimeConfig.aiConnection;
     if (!requestedRuntimeConfig?.aiConnection && !existing.runtimeConfig.aiConnection
       && !isAgentSetupDraft(existing)
       && requestedAdapterType === "paperclip_runner" && nextAiConfig.provider === "acpx"
