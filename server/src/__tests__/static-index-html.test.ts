@@ -35,6 +35,9 @@ describe("static SPA fallback HTML", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-runtime-index-"));
     tempDirs.push(dir);
     fs.writeFileSync(path.join(dir, "index.html"), `<html><head>
+      <!-- PAPERCLIP_OPEN_GRAPH_START -->
+      <meta property="og:title" content="Paperclip" />
+      <!-- PAPERCLIP_OPEN_GRAPH_END -->
       <script type="module" src="./assets/app.js"></script>
       <link rel="stylesheet" href="./assets/app.css">
       <link rel="manifest" href="./site.webmanifest">
@@ -42,12 +45,19 @@ describe("static SPA fallback HTML", () => {
     </head></html>`);
     for (const prefix of ["", "/paperclip"]) {
       vi.stubEnv("PAPERCLIP_BASE_PATH", prefix);
-      const html = readBrandedStaticIndexHtml(dir);
+      const routePath = `${prefix}/PAP/issues/PAP-123`;
+      const html = readBrandedStaticIndexHtml(dir, routePath, "https://paperclip.example");
       expect(html).toContain(`name="paperclip-base-path" content="${prefix}"`);
       expect(html).toContain(`src="${prefix}/assets/app.js"`);
       expect(html).toContain(`href="${prefix}/assets/app.css"`);
       expect(html).toContain(`href="${prefix}/site.webmanifest"`);
       expect(html).toContain('href="//example.test"');
+      expect(html).toContain(
+        `<meta property="og:image" content="https://paperclip.example${prefix}/og-card.png" />`,
+      );
+      expect(html).toContain(
+        `<meta property="og:url" content="https://paperclip.example${prefix}/issues" />`,
+      );
     }
   });
 

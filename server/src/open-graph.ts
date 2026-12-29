@@ -1,3 +1,9 @@
+import {
+  normalizeDeploymentBasePath,
+  stripDeploymentBasePath,
+  withDeploymentBasePath,
+} from "@paperclipai/shared/deployment-base-path";
+
 const OPEN_GRAPH_BLOCK_START = "<!-- PAPERCLIP_OPEN_GRAPH_START -->";
 const OPEN_GRAPH_BLOCK_END = "<!-- PAPERCLIP_OPEN_GRAPH_END -->";
 
@@ -107,15 +113,18 @@ function classifyRoute(pathname: string): {
 export function resolveRouteOpenGraph(
   rawUrlOrPath: string,
   publicOrigin: string | null = resolveConfiguredPublicOrigin(),
+  deploymentBasePath = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH),
 ): RouteOpenGraphMetadata {
-  const pathname = normalizePathname(rawUrlOrPath);
+  const pathname = normalizePathname(stripDeploymentBasePath(rawUrlOrPath, deploymentBasePath));
   const route = classifyRoute(pathname);
   const safeOrigin = normalizeConfiguredOrigin(publicOrigin ?? undefined);
+  const imagePath = withDeploymentBasePath("/og-card.png", deploymentBasePath);
+  const canonicalPath = withDeploymentBasePath(route.canonicalPath, deploymentBasePath);
   return {
     title: route.title,
     description: route.description,
-    imageUrl: safeOrigin ? `${safeOrigin}/og-card.png` : "/og-card.png",
-    canonicalUrl: safeOrigin ? `${safeOrigin}${route.canonicalPath}` : null,
+    imageUrl: safeOrigin ? `${safeOrigin}${imagePath}` : imagePath,
+    canonicalUrl: safeOrigin ? `${safeOrigin}${canonicalPath}` : null,
   };
 }
 
@@ -140,11 +149,12 @@ export function applyRouteOpenGraph(
   html: string,
   rawUrlOrPath: string,
   publicOrigin: string | null = resolveConfiguredPublicOrigin(),
+  deploymentBasePath = normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH),
 ): string {
   const start = html.indexOf(OPEN_GRAPH_BLOCK_START);
   const end = html.indexOf(OPEN_GRAPH_BLOCK_END);
   if (start === -1 || end === -1 || end < start) return html;
-  const meta = resolveRouteOpenGraph(rawUrlOrPath, publicOrigin);
+  const meta = resolveRouteOpenGraph(rawUrlOrPath, publicOrigin, deploymentBasePath);
   const replacement = `${OPEN_GRAPH_BLOCK_START}\n    ${renderOpenGraphMetaTags(meta)}\n    ${OPEN_GRAPH_BLOCK_END}`;
   return `${html.slice(0, start)}${replacement}${html.slice(end + OPEN_GRAPH_BLOCK_END.length)}`;
 }
