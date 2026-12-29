@@ -1,3 +1,4 @@
+import { normalizeDeploymentBasePath, withDeploymentBasePath } from "@paperclipai/shared/deployment-base-path";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
 import {
   AwsMcpCredentialError,
@@ -9488,7 +9489,7 @@ export function createToolGatewayService(
       "gatewayPublicId" | "name"
     >,
   ): ToolMcpGatewayClientSnippet[] {
-    const endpoint = gatewayEndpointPath(gateway.gatewayPublicId);
+    const endpoint = withDeploymentBasePath(gatewayEndpointPath(gateway.gatewayPublicId), normalizeDeploymentBasePath(process.env.PAPERCLIP_BASE_PATH));
     const bearerPlaceholder = "pcgw_...";
     return [
       {
