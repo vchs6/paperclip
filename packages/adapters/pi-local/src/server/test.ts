@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type {
   AdapterEnvironmentCheck,
   AdapterEnvironmentTestContext,
@@ -20,6 +23,8 @@ import {
   runAdapterExecutionTargetProcess,
   describeAdapterExecutionTarget,
   resolveAdapterExecutionTargetCwd,
+  prepareAdapterExecutionTargetRuntime,
+  overrideAdapterExecutionTargetRemoteCwd,
 } from "@paperclipai/adapter-utils/execution-target";
 import { discoverPiModelsCached } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
@@ -129,11 +134,45 @@ export async function testEnvironment(
   for (const [key, value] of Object.entries(envConfig)) {
     if (typeof value === "string") env[key] = value;
   }
-  const preparedRuntimeConfig = targetIsRemote ? null : await preparePiRuntimeConfig({ env });
+  const preparedRuntimeConfig = await preparePiRuntimeConfig({ env });
+  let probeTarget = target;
+  let probeCwd = cwd;
+  let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
+  let preparedRuntimeWorkspaceLocalDir: string | null = null;
   try {
+    if (targetIsRemote && preparedRuntimeConfig.agentConfigDir) {
+      preparedRuntimeWorkspaceLocalDir = await fs.mkdtemp(path.join(os.tmpdir(), `paperclip-pi-envtest-${runId}-`));
+      try {
+        const preparedRuntime = await prepareAdapterExecutionTargetRuntime({
+          runId,
+          target,
+          adapterKey: "pi",
+          workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
+          workspaceRemoteDir: cwd,
+          installCommand: SANDBOX_INSTALL_COMMAND,
+          detectCommand: command,
+          workspaceRestoreRetryDelaysMs: [],
+          assets: [{ key: "agentConfig", localDir: preparedRuntimeConfig.agentConfigDir }],
+        });
+        restoreRemoteWorkspace = () => preparedRuntime.restoreWorkspace();
+        probeCwd = preparedRuntime.workspaceRemoteDir ?? probeCwd;
+        probeTarget = overrideAdapterExecutionTargetRemoteCwd(target, probeCwd) ?? target;
+        const remoteAgentConfigDir = preparedRuntime.assetDirs.agentConfig;
+        if (!remoteAgentConfigDir) throw new Error("Pi agent config asset was not staged");
+        preparedRuntimeConfig.env.PI_CODING_AGENT_DIR = remoteAgentConfigDir;
+      } catch {
+        checks.push({
+          code: "pi_environment_unprepared",
+          level: "error",
+          message: `Could not prepare the Pi provider config inside ${targetLabel ?? "the environment"}.`,
+          hint: "Check that the environment is reachable and has free disk space, then retry the test.",
+        });
+        return { adapterType: ctx.adapterType, status: summarizeStatus(checks), checks, testedAt: new Date().toISOString() };
+      }
+    }
     const runtimeEnv = normalizeEnv(ensurePathInEnv({
       ...sanitizeInheritedPaperclipEnv(process.env),
-      ...(preparedRuntimeConfig?.env ?? env),
+      ...preparedRuntimeConfig.env,
     }));
 
     const cwdInvalid = checks.some((check) => check.code === "pi_cwd_invalid");
@@ -147,7 +186,7 @@ export async function testEnvironment(
     } else {
       const installCheck = await maybeRunSandboxInstallCommand({
         runId,
-        target,
+        target: probeTarget,
         adapterKey: "pi",
         installCommand: SANDBOX_INSTALL_COMMAND,
       detectCommand: command,
@@ -155,7 +194,7 @@ export async function testEnvironment(
       });
       if (installCheck) checks.push(installCheck);
       try {
-        await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+        await ensureAdapterExecutionTargetCommandResolvable(command, probeTarget, probeCwd, runtimeEnv);
         checks.push({
           code: "pi_command_resolvable",
           level: "info",
@@ -272,11 +311,11 @@ export async function testEnvironment(
       try {
         const probe = await runAdapterExecutionTargetProcess(
           runId,
-          target,
+          probeTarget,
           command,
           args,
           {
-            cwd,
+            cwd: probeCwd,
             env: runtimeEnv,
             timeoutSec: 60,
             graceSec: 5,
@@ -346,6 +385,10 @@ export async function testEnvironment(
       testedAt: new Date().toISOString(),
     };
   } finally {
-    await preparedRuntimeConfig?.cleanup();
+    await restoreRemoteWorkspace?.().catch(() => {});
+    if (preparedRuntimeWorkspaceLocalDir) {
+      await fs.rm(preparedRuntimeWorkspaceLocalDir, { recursive: true, force: true }).catch(() => {});
+    }
+    await preparedRuntimeConfig.cleanup();
   }
 }
