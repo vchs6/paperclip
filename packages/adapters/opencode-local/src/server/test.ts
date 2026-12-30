@@ -196,16 +196,25 @@ export async function testEnvironment(
             }]
             : [],
         });
-      } catch {
+      } catch (error) {
         // The environment test reports what is wrong with the environment. A
         // failed upload (for example an SSH connection the host closes) is a
         // finding, not a server crash. The raw transport text can name hosts
         // and ports, so the check carries a fixed message.
+        const missingKubernetesWorkspaceRoot =
+          error instanceof Error &&
+          error.message.includes("Kubernetes file sync requires a workspace remote dir on the lease metadata.");
         checks.push({
-          code: "opencode_environment_unprepared",
+          code: missingKubernetesWorkspaceRoot
+            ? "opencode_environment_workspace_root_missing"
+            : "opencode_environment_unprepared",
           level: "error",
-          message: `Could not prepare the probe workspace inside ${targetLabel ?? "the environment"}.`,
-          hint: "Check that the environment is reachable and has free disk space, then retry the test.",
+          message: missingKubernetesWorkspaceRoot
+            ? "Kubernetes did not provide the workspace path required to stage the OpenCode probe."
+            : `Could not prepare the probe workspace inside ${targetLabel ?? "the environment"}.`,
+          hint: missingKubernetesWorkspaceRoot
+            ? "Ensure the Kubernetes lease includes its requested workspace path, then retry the test."
+            : "Check that the environment is reachable and has free disk space, then retry the test.",
         });
         return { adapterType: ctx.adapterType, status: summarizeStatus(checks), checks, testedAt: new Date().toISOString() };
       }

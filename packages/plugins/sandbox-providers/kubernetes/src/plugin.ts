@@ -135,10 +135,9 @@ const readySandboxesByLease = new Set<string>();
 const RESUME_READY_TIMEOUT_MS = 30_000;
 const RESUME_READY_POLL_MS = 1_000;
 
-// The workspace remote dir is the confinement root for native file sync. It is
-// recorded on the lease metadata at realizeWorkspace time (`remoteCwd`); require
-// it so a sync can never run without a concrete root to confine every sandbox
-// path against.
+// The workspace remote dir is the confinement root for native file sync. It
+// must be on lease metadata before the first sync; workspace realization is
+// persisted separately by the server and does not update this lease object.
 function resolveSyncRemoteDir(lease: PluginEnvironmentLease): string {
   const remoteCwd = lease.metadata?.remoteCwd;
   if (typeof remoteCwd === "string" && remoteCwd.trim().length > 0) {
@@ -476,6 +475,7 @@ const plugin = definePlugin({
     const podName = await orchestrator.findPod(clients, namespace, jobName);
 
     const leaseMetadata: KubernetesLeaseMetadata = {
+      remoteCwd: params.requestedCwd?.trim() || "/workspace",
       namespace,
       jobName,
       podName,
@@ -554,6 +554,9 @@ const plugin = definePlugin({
     }
 
     const leaseMetadata: KubernetesLeaseMetadata = {
+      remoteCwd: params.requestedCwd?.trim() ||
+        (typeof params.leaseMetadata?.remoteCwd === "string" ? params.leaseMetadata.remoteCwd.trim() : "") ||
+        "/workspace",
       namespace,
       jobName: params.providerLeaseId,
       podName: check.podName,
