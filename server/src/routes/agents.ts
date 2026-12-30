@@ -5978,8 +5978,12 @@ export function agentRoutes(
       await assertAntigravityCandidateCoversEnvironment(existing.companyId, requestedAdapterType, nextAiConfig,
         hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId);
     }
+    // Null is an explicit one-request marker from the config form for
+    // harness-owned authentication. An omitted connection still preserves a
+    // compatible binding when another runtime setting changes.
+    const clearAiConnection = requestedRuntimeConfig?.aiConnection === null;
     if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
-      && !isAgentSetupDraft(existing)) {
+      && !clearAiConnection && !isAgentSetupDraft(existing)) {
       const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
       if (existingBinding && agentHarnessType(existing.adapterType, existing.adapterConfig) === agentHarnessType(requestedAdapterType, nextAiConfig)
         && (existingBinding.mode === "router" || isAiConnectionCompatible(existingBinding,
@@ -5987,6 +5991,7 @@ export function agentRoutes(
         requestedRuntimeConfig.aiConnection = existingBinding;
       }
     }
+    if (clearAiConnection && requestedRuntimeConfig) delete requestedRuntimeConfig.aiConnection;
     if (!requestedRuntimeConfig?.aiConnection && !existing.runtimeConfig.aiConnection
       && !isAgentSetupDraft(existing)
       && requestedAdapterType === "paperclip_runner" && nextAiConfig.provider === "acpx"

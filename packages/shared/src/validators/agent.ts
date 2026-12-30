@@ -72,13 +72,15 @@ export const createAgentInstructionsBundleSchema = z.object({
   }),
 });
 
-export const agentRuntimeConfigSchema = z.object({
+const agentRuntimeConfigBaseSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
   cloudTrialInference: z.boolean().optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),
   }).strict().optional(),
-}).catchall(z.unknown()).superRefine((value, ctx) => {
+}).catchall(z.unknown());
+
+function rejectRemovedAgentRuntimeSettings(value: Record<string, unknown>, ctx: z.RefinementCtx) {
   if (Object.prototype.hasOwnProperty.call(value, "modelProfiles")) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -86,7 +88,15 @@ export const agentRuntimeConfigSchema = z.object({
       message: "runtimeConfig.modelProfiles is no longer supported",
     });
   }
-});
+}
+
+export const agentRuntimeConfigSchema = agentRuntimeConfigBaseSchema.superRefine(rejectRemovedAgentRuntimeSettings);
+
+// Agent updates use null as an explicit one-request intent to clear a saved
+// connection. The route removes the marker before persisting runtimeConfig.
+const agentRuntimeConfigUpdateSchema = agentRuntimeConfigBaseSchema.extend({
+  aiConnection: aiConnectionBindingSchema.nullable().optional(),
+}).superRefine(rejectRemovedAgentRuntimeSettings);
 
 export const createAgentSchema = z.object({
   setupId: z.string().guid().optional(),
@@ -176,6 +186,7 @@ export const updateAgentSchema = objectWithoutDefaults(
 )
   .partial()
   .extend({
+    runtimeConfig: agentRuntimeConfigUpdateSchema.optional(),
     permissions: z.never().optional(),
     runtimeSettings: agentRuntimeSettingsPatchSchema.optional(),
     replaceAdapterConfig: z.boolean().optional(),

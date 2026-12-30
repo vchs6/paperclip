@@ -11,6 +11,7 @@ import { OnboardingSignInMark } from "./AdapterLoginChrome";
 import { AdapterLoginPanel, AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
 import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
 import { ApiError } from "../api/client";
+import { aiConnectionsApi } from "../api/ai-connections";
 import { CodexLocalConfigFields } from "../adapters/codex-local/config-fields";
 import type { AdapterConfigFieldsProps } from "../adapters/types";
 import { createAppQueryClient } from "../lib/query-client";
@@ -339,6 +340,75 @@ describe("AgentConfigForm session replay masking", () => {
     await flushReact();
 
     expect(isBlockedFromReplay("WXYZ-1234", document.body)).toBe(true);
+  });
+
+  it("lets an existing Pi agent switch to harness sign-in and clears its saved connection", async () => {
+    const accountList = vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [{
+        id: "11111111-1111-4111-8111-111111111111",
+        grantId: "22222222-2222-4222-8222-222222222222",
+        companyId: "company-1",
+        provider: "openrouter",
+        method: "api_key",
+        name: "Shared OpenRouter",
+        ownership: "shared",
+        isDefault: false,
+        status: "connected",
+      }],
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const onSave = vi.fn();
+    const agent = makeAgent({
+      adapterType: "pi_local",
+      adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.6" },
+      runtimeConfig: {
+        aiConnection: {
+          provider: "openrouter",
+          method: "api_key",
+          mode: "shared",
+          connectionId: "11111111-1111-4111-8111-111111111111",
+          grantId: "22222222-2222-4222-8222-222222222222",
+        },
+      },
+    });
+
+    try {
+      await act(() => root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <TooltipProvider>
+              <AgentConfigForm mode="edit" agent={agent} onSave={onSave} hidePromptTemplate showAdapterTypeField={false} />
+            </TooltipProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      ));
+      await flushReact();
+
+      const connection = container.querySelector<HTMLElement>('[role="combobox"][aria-label="Connection"]');
+      expect(connection).not.toBeNull();
+      await act(() => { connection!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+      await flushReact();
+      const harnessSignIn = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+        .find((option) => option.textContent?.trim() === "Use harness sign-in");
+      expect(harnessSignIn).toBeDefined();
+      await act(() => { harnessSignIn!.click(); });
+      await flushReact();
+      expect(container.querySelector('[role="combobox"][aria-label="Connection"]')?.textContent)
+        .toContain("Use harness sign-in");
+
+      await clickByText(container, "Save");
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+        runtimeConfig: { aiConnection: null },
+      }));
+    } finally {
+      accountList.mockRestore();
+    }
   });
 
   it("holds the connection test while the agent is set up for its saved environment", async () => {

@@ -22,6 +22,11 @@ describe("agent update schema", () => {
   it("accepts profile and budget limit changes", () => {
     expect(updateAgentSchema.parse({ name: "Renamed", budgetMonthlyCents: 100 })).toEqual({ name: "Renamed", budgetMonthlyCents: 100 });
   });
+  it("accepts an explicit null AI connection to clear managed auth from an existing agent", () => {
+    expect(updateAgentSchema.parse({ runtimeConfig: { aiConnection: null } })).toEqual({
+      runtimeConfig: { aiConnection: null },
+    });
+  });
 });
 
 describe("reset agent session schema", () => {

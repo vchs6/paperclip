@@ -3194,6 +3194,40 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(row.runtimeConfig).not.toHaveProperty("aiConnection");
   });
 
+  it("clears an existing Pi agent's saved connection when switching to harness sign-in", async () => {
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Pi harness auth",
+      createdByUserId: "alice",
+      adapterType: "pi_local",
+      adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.6" },
+      runtimeConfig: { aiConnection: {
+        provider: "openrouter",
+        method: "api_key",
+        mode: "responsible_user",
+      } },
+    });
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId] }; next(); });
+    app.use("/api", agentRoutes(db));
+    app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(error.status ?? 500).json({ error: error.message }); });
+    const server = app.listen(0, "127.0.0.1");
+    try {
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+      const saved = await request(server).patch(`/api/agents/${agentId}`).send({
+        runtimeConfig: { aiConnection: null },
+      });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      expect(saved.body.runtimeConfig).not.toHaveProperty("aiConnection");
+      const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
+      expect(row.runtimeConfig).not.toHaveProperty("aiConnection");
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
   it("creates and hires agents with an authorized restricted shared connection", async () => {
     const { agentRoutes } = await import("../routes/agents.js");
     await db.update(companies).set({ requireBoardApprovalForNewAgents: false }).where(eq(companies.id, companyId));
